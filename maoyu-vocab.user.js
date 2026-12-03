@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         摸鱼背单词
 // @namespace    local.maoyu.vocab
-// @version      1.1.0
-// @description  透明底黑字单词浮层，四种样式可切换，点击/滚轮翻词，支持本地文件夹词库、文件导入与 GitHub 远程词表
+// @version      1.2.0
+// @description  透明底黑字单词浮层，四种样式可切换，点击/滚轮翻词，多词表分别记忆进度，支持本地文件夹词库、文件导入与 GitHub 远程词表
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -28,6 +28,8 @@
   const KEY_SETTINGS = 'mw:settings-v1';
   const KEY_LISTS = 'mw:lists-v1';
   const KEY_CACHE = 'mw:dir-cache-v1';
+  const KEY_POS = 'mw:pos-v1';
+  const KEY_PROGRESS = 'mw:progress-v1';
 
   const HIT_EXTRA = 16;
   const REMOTE_LIST = {
@@ -115,10 +117,14 @@
   if (document.getElementById('mw-root')) return;
 
   let settings = Object.assign({}, DEFAULTS, gmGet(KEY_SETTINGS, {}));
+  let savedPos = gmGet(KEY_POS, undefined);
+  if (savedPos === undefined) savedPos = settings.pos || null;
+  let progressMap = gmGet(KEY_PROGRESS, {});
   let customLists = gmGet(KEY_LISTS, []);
   let dirCache = gmGet(KEY_CACHE, null);
   let dirNeedsAuth = false;
   let queue = [];
+  let queueSeed = 1;
   let qpos = 0;
   let hidden = false;
   let drag = null;
@@ -188,10 +194,22 @@
 
   addStyle(CSS);
 
-  function shuffle(items) {
+  function makeRandom(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function shuffle(items, seed) {
     const a = items.slice();
+    const rnd = makeRandom(Number.isFinite(seed) ? seed : Math.floor(Math.random() * 0x7fffffff));
     for (let i = a.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
+      const j = Math.floor(rnd() * (i + 1));
       [a[i], a[j]] = [a[j], a[i]];
     }
     return a;
@@ -213,8 +231,50 @@
 
   function resetQueue() {
     const list = currentList();
-    queue = shuffle([...Array(list.words.length).keys()]);
+    queueSeed = Math.floor(Math.random() * 0x7fffffff);
+    queue = shuffle([...Array(list.words.length).keys()], queueSeed);
     qpos = 0;
+  }
+
+  function restoreQueue() {
+    const list = currentList();
+    if (!list.words.length) {
+      queue = [];
+      qpos = 0;
+      return;
+    }
+    const rec = progressMap[settings.listId];
+    if (!rec || !Number.isFinite(rec.seed)) {
+      resetQueue();
+      return;
+    }
+    queueSeed = rec.seed;
+    queue = shuffle([...Array(list.words.length).keys()], queueSeed);
+    let pos = Number.isFinite(rec.pos) ? rec.pos : 0;
+    if (rec.word) {
+      const idx = list.words.findIndex((w) => w.word === rec.word);
+      if (idx < 0) {
+        resetQueue();
+        return;
+      }
+      const at = queue.indexOf(idx);
+      if (at >= 0) pos = at;
+    }
+    qpos = Math.max(0, Math.min(pos, queue.length - 1));
+  }
+
+  function saveProgress() {
+    const list = currentList();
+    if (!list.words.length || !queue.length) return;
+    const item = list.words[queue[qpos]] || list.words[0];
+    progressMap[settings.listId] = {
+      seed: queueSeed,
+      pos: qpos,
+      word: item.word,
+      total: list.words.length,
+      ts: Date.now()
+    };
+    gmSet(KEY_PROGRESS, progressMap);
   }
 
   function saveSettings() {
@@ -293,7 +353,7 @@
   function ensureQueue() {
     const list = currentList();
     if (!list.words.length) return;
-    if (queue.length !== list.words.length) resetQueue();
+    if (queue.length !== list.words.length) restoreQueue();
   }
 
   const root = document.createElement('div');
@@ -321,6 +381,7 @@
     wordEl.textContent = item.word;
     meanEl.textContent = item.meaning;
     progressEl.textContent = (qpos + 1) + '/' + queue.length;
+    saveProgress();
   }
 
   function nextWord() {
@@ -328,10 +389,7 @@
     if (!list.words.length) return;
     ensureQueue();
     qpos += 1;
-    if (qpos >= queue.length) {
-      queue = shuffle([...Array(list.words.length).keys()]);
-      qpos = 0;
-    }
+    if (qpos >= queue.length) resetQueue();
     render();
   }
 
@@ -378,15 +436,82 @@
     root.style.bottom = 'auto';
   }
 
+  function clamp(n, min, max) {
+    return Math.max(min, Math.min(n, max));
+  }
+
+  function anchorsFromRect(rect) {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    return {
+      ax: rect.left + rect.width / 2 < vw / 2 ? 'left' : 'right',
+      ay: rect.top + rect.height / 2 < vh / 2 ? 'top' : 'bottom',
+      left: rect.left,
+      top: rect.top,
+      right: vw - rect.right,
+      bottom: vh - rect.bottom
+    };
+  }
+
+  function applyAnchors(p) {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (p.ax === 'left') {
+      root.style.left = clamp(Number(p.left) || 0, 0, Math.max(0, vw - 40)) + 'px';
+      root.style.right = 'auto';
+    } else {
+      root.style.right = clamp(Number(p.right) || 0, 0, Math.max(0, vw - 40)) + 'px';
+      root.style.left = 'auto';
+    }
+    if (p.ay === 'top') {
+      root.style.top = clamp(Number(p.top) || 0, 0, Math.max(0, vh - 16)) + 'px';
+      root.style.bottom = 'auto';
+    } else {
+      root.style.bottom = clamp(Number(p.bottom) || 0, 0, Math.max(0, vh - 16)) + 'px';
+      root.style.top = 'auto';
+    }
+  }
+
+  let posSaveTimer = 0;
+
+  function persistPos() {
+    savedPos = anchorsFromRect(root.getBoundingClientRect());
+    gmSet(KEY_POS, savedPos);
+  }
+
+  function queuePosSave() {
+    if (posSaveTimer) return;
+    posSaveTimer = setTimeout(() => {
+      posSaveTimer = 0;
+      persistPos();
+    }, 250);
+  }
+
   function place() {
-    if (settings.pos && Number.isFinite(settings.pos.left) && Number.isFinite(settings.pos.top)) {
-      setPos(settings.pos.left, settings.pos.top);
+    if (savedPos && (savedPos.ax === 'left' || savedPos.ax === 'right') &&
+        (savedPos.ay === 'top' || savedPos.ay === 'bottom')) {
+      applyAnchors(savedPos);
       return;
     }
-    requestAnimationFrame(() => {
+    if (savedPos && Number.isFinite(savedPos.left) && Number.isFinite(savedPos.top)) {
       const rect = root.getBoundingClientRect();
-      setPos(window.innerWidth - rect.width - 24, window.innerHeight - rect.height - 24);
-    });
+      const migrated = anchorsFromRect({
+        left: savedPos.left,
+        top: savedPos.top,
+        width: rect.width,
+        height: rect.height,
+        right: savedPos.left + rect.width,
+        bottom: savedPos.top + rect.height
+      });
+      savedPos = migrated;
+      gmSet(KEY_POS, migrated);
+      applyAnchors(migrated);
+      return;
+    }
+    root.style.left = 'auto';
+    root.style.top = 'auto';
+    root.style.right = '24px';
+    root.style.bottom = '24px';
   }
 
   function toggleHidden() {
@@ -412,7 +537,10 @@
     const dx = e.clientX - drag.x;
     const dy = e.clientY - drag.y;
     if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
-    if (drag.moved) setPos(drag.left + dx, drag.top + dy);
+    if (drag.moved) {
+      setPos(drag.left + dx, drag.top + dy);
+      queuePosSave();
+    }
   });
 
   root.addEventListener('pointerup', (e) => {
@@ -421,8 +549,11 @@
     drag = null;
     try { root.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
     if (moved) {
-      settings.pos = { left: root.offsetLeft, top: root.offsetTop };
-      saveSettings();
+      if (posSaveTimer) {
+        clearTimeout(posSaveTimer);
+        posSaveTimer = 0;
+      }
+      persistPos();
     } else {
       nextWord();
     }
@@ -605,7 +736,7 @@
     if (dirCache && dirCache.lists.length && settings.listId === 'builtin') {
       settings.listId = dirCache.lists[0].id;
       saveSettings();
-      resetQueue();
+      restoreQueue();
     }
     rebuildListSelect();
     updateStatus();
@@ -631,7 +762,7 @@
     gmSet(KEY_LISTS, customLists);
     settings.listId = added[0].id;
     saveSettings();
-    resetQueue();
+    restoreQueue();
     rebuildListSelect();
     render();
     updateStatus('已导入 ' + added.length + ' 个词表');
@@ -683,7 +814,7 @@
         gmSet(KEY_LISTS, customLists);
         settings.listId = REMOTE_LIST.id;
         saveSettings();
-        resetQueue();
+        restoreQueue();
         rebuildListSelect();
         render();
         updateStatus('已更新：' + words.length + ' 词');
@@ -855,7 +986,7 @@
     listSelect.addEventListener('change', () => {
       settings.listId = listSelect.value;
       saveSettings();
-      resetQueue();
+      restoreQueue();
       render();
     });
 
@@ -869,10 +1000,12 @@
     });
 
     panel.querySelector('.mp-reset').addEventListener('click', () => {
-      settings.pos = null;
-      saveSettings();
-      const rect = root.getBoundingClientRect();
-      setPos(window.innerWidth - rect.width - 24, window.innerHeight - rect.height - 24);
+      savedPos = null;
+      gmSet(KEY_POS, null);
+      root.style.left = 'auto';
+      root.style.top = 'auto';
+      root.style.right = '24px';
+      root.style.bottom = '24px';
     });
 
     panel.style.display = 'none';
@@ -915,7 +1048,7 @@
   }
 
   document.documentElement.appendChild(root);
-  resetQueue();
+  restoreQueue();
   render();
   apply();
   place();
