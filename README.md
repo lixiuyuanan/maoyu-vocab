@@ -7,7 +7,8 @@
 1. 安装 [Tampermonkey](https://www.tampermonkey.net/) 或暴力猴。
 2. 点下面的安装链接，在打开的页面点「安装」（任选一个能打开的）：
 
-- [安装脚本（加速镜像）](https://gh-proxy.com/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/maoyu-vocab.user.js)
+- [安装脚本（加速镜像 1）](https://gh-proxy.com/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/maoyu-vocab.user.js)
+- [安装脚本（加速镜像 2）](https://gh-proxy.org/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/maoyu-vocab.user.js)
 - [安装脚本（jsDelivr）](https://cdn.jsdelivr.net/gh/lixiuyuanan/maoyu-vocab@main/maoyu-vocab.user.js)
 - [安装脚本（GitHub raw）](https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/maoyu-vocab.user.js)
 
