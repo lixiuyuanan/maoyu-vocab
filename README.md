@@ -5,10 +5,11 @@
 ## 安装
 
 1. 安装 [Tampermonkey](https://www.tampermonkey.net/) 或暴力猴。
-2. 点下面的安装链接，在打开的页面点「安装」：
+2. 点下面的安装链接，在打开的页面点「安装」（任选一个能打开的）：
 
-- [安装脚本（raw）](https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/maoyu-vocab.user.js)
-- [安装脚本（jsDelivr，国内更快）](https://cdn.jsdelivr.net/gh/lixiuyuanan/maoyu-vocab@main/maoyu-vocab.user.js)
+- [安装脚本（加速镜像）](https://gh-proxy.com/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/maoyu-vocab.user.js)
+- [安装脚本（jsDelivr）](https://cdn.jsdelivr.net/gh/lixiuyuanan/maoyu-vocab@main/maoyu-vocab.user.js)
+- [安装脚本（GitHub raw）](https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/maoyu-vocab.user.js)
 
 ## 使用
 
@@ -44,7 +45,7 @@
 
 Tampermonkey 会按 `@updateURL` 定期检查脚本更新，不需要重新安装。
 
-词表更新与脚本分开：脚本菜单或设置面板的「更新词表」会从 GitHub 拉取 `words/cet4_recent.txt`，无需更新脚本。
+词表更新与脚本分开：脚本菜单或设置面板的「更新词表」会从 GitHub 拉取 `words/cet4_recent.txt`。脚本内置多个下载源（加速镜像、jsDelivr、raw、GitHub API），会按顺序自动重试，无需手动换源。
 
 ## 文件
 
