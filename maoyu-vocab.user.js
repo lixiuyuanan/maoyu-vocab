@@ -11,10 +11,13 @@
 // @grant        GM_xmlhttpRequest
 // @connect      raw.githubusercontent.com
 // @connect      cdn.jsdelivr.net
+// @connect      gh-proxy.com
+// @connect      gh-proxy.org
+// @connect      api.github.com
 // @homepageURL  https://github.com/lixiuyuanan/maoyu-vocab
 // @supportURL   https://github.com/lixiuyuanan/maoyu-vocab/issues
-// @updateURL    https://cdn.jsdelivr.net/gh/lixiuyuanan/maoyu-vocab@main/maoyu-vocab.user.js
-// @downloadURL  https://cdn.jsdelivr.net/gh/lixiuyuanan/maoyu-vocab@main/maoyu-vocab.user.js
+// @updateURL    https://gh-proxy.com/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/maoyu-vocab.user.js
+// @downloadURL  https://gh-proxy.com/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/maoyu-vocab.user.js
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -33,8 +36,11 @@
     file: 'cet4_recent.txt'
   };
   const REMOTE_URLS = [
+    'https://gh-proxy.com/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/cet4_recent.txt',
+    'https://gh-proxy.org/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/cet4_recent.txt',
     'https://cdn.jsdelivr.net/gh/lixiuyuanan/maoyu-vocab@main/words/cet4_recent.txt',
-    'https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/cet4_recent.txt'
+    'https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/cet4_recent.txt',
+    'https://api.github.com/repos/lixiuyuanan/maoyu-vocab/contents/words/cet4_recent.txt?ref=main'
   ];
 
   const DEFAULTS = {
@@ -659,7 +665,14 @@
     let lastErr = null;
     for (let i = 0; i < REMOTE_URLS.length; i += 1) {
       try {
-        const text = await gmFetch(REMOTE_URLS[i]);
+        let text = await gmFetch(REMOTE_URLS[i]);
+        if (/^https:\/\/api\.github\.com\//.test(REMOTE_URLS[i])) {
+          const data = JSON.parse(text);
+          const bin = atob(String(data.content || '').replace(/\s+/g, ''));
+          const bytes = new Uint8Array(bin.length);
+          for (let j = 0; j < bin.length; j += 1) bytes[j] = bin.charCodeAt(j);
+          text = new TextDecoder('utf-8').decode(bytes);
+        }
         const words = parseWords(text, REMOTE_LIST.file);
         if (!words.length) throw new Error('词表为空');
         customLists = customLists.filter((l) => l.id !== REMOTE_LIST.id).concat([{
