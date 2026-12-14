@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         摸鱼背单词
+// @name         墨鱼背单词
 // @namespace    local.maoyu.vocab
-// @version      1.3.0
-// @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；支持墨墨今日任务同步、本地词典与 Bing 翻译兜底
+// @version      1.3.1
+// @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；墨墨待完成/新学完成/复习完成三词库，本地词典与 Bing 翻译兜底
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -136,8 +136,14 @@
   let progressMap = gmGet(KEY_PROGRESS, {});
   let mm = gmGet(KEY_MM, null);
   if (!mm || typeof mm !== 'object') mm = {};
-  mm = Object.assign({ token: '', auto: true, marks: true, date: '', syncedAt: 0, progress: null, items: [] }, mm);
+  mm = Object.assign({
+    token: '', auto: true, marks: true, date: '', syncedAt: 0, progress: null,
+    items: [], doneNew: [], doneReview: [],
+    pickPending: true, pickNew: true, pickReview: true
+  }, mm);
   mm.items = Array.isArray(mm.items) ? mm.items : [];
+  mm.doneNew = Array.isArray(mm.doneNew) ? mm.doneNew : [];
+  mm.doneReview = Array.isArray(mm.doneReview) ? mm.doneReview : [];
   let bingCache = gmGet(KEY_BING, {});
   if (!bingCache || typeof bingCache !== 'object') bingCache = {};
   let bingTried = {};
@@ -200,6 +206,7 @@
       padding:3px 8px;cursor:pointer;line-height:1.5;font-family:inherit;}
     #mw-panel .mp-btn:hover{border-color:#bbb;}
     #mw-panel .mp-btn.on{border-color:#888;color:#111;}
+    #mw-panel .mp-btn:disabled{color:#bbb;border-color:#eee;cursor:default;}
     #mw-panel a.mp-btn{display:inline-block;text-decoration:none;text-align:center;}
     #mw-panel .mp-mm-token{width:100%;font-size:11px;padding:3px 6px;border:1px solid #ddd;border-radius:4px;
       font-family:inherit;color:#333;background:#fff;}
@@ -207,7 +214,7 @@
     #mw-panel .mp-col{flex:1;min-width:0;}
     #mw-panel select{width:100%;font-size:11px;padding:3px 4px;border:1px solid #ddd;border-radius:4px;
       background:#fff;color:#333;font-family:inherit;}
-    #mw-panel .mp-actions{display:flex;gap:6px;margin-top:6px;}
+    #mw-panel .mp-actions{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;}
     #mw-panel .mp-status{font-size:10.5px;color:#999;margin-top:6px;line-height:1.5;word-break:break-all;}
     #mw-panel .mp-toggles{display:flex;flex-wrap:wrap;gap:6px 14px;margin:8px 0 10px;font-size:11px;color:#555;}
     #mw-panel .mp-toggles label{display:flex;align-items:center;gap:4px;cursor:pointer;}
@@ -255,7 +262,9 @@
     if (dirCache && Array.isArray(dirCache.lists)) {
       dirCache.lists.forEach((l) => { if (l && l.id && Array.isArray(l.words) && l.words.length) map[l.id] = l; });
     }
-    if (mm.token) map[MM_LIST_ID] = maimemoList();
+    if (mm.token) {
+      map[MM_LIST_ID] = maimemoListOf(MM_LIST_ID, '墨墨 · 今日', mmSelectedItems());
+    }
     return map;
   }
 
@@ -327,8 +336,8 @@
     return dictMap.get(String(word).toLowerCase()) || null;
   }
 
-  function maimemoWords() {
-    return mm.items.map((it) => {
+  function maimemoWords(items) {
+    return items.map((it) => {
       const entry = dictLookup(it.word);
       return {
         word: it.word,
@@ -340,18 +349,39 @@
     }).filter((w) => w.word);
   }
 
-  function maimemoList() {
-    return { id: MM_LIST_ID, name: '墨墨 · 今日任务', words: maimemoWords() };
+  function maimemoListOf(id, name, items) {
+    return { id, name, words: maimemoWords(items) };
+  }
+
+  function mmSelectedItems() {
+    const out = [];
+    const seen = {};
+    const add = (items) => {
+      items.forEach((it) => {
+        if (!it.word || seen[it.word]) return;
+        seen[it.word] = true;
+        out.push(it);
+      });
+    };
+    if (mm.pickPending) add(mm.items);
+    if (mm.pickNew) add(mm.doneNew);
+    if (mm.pickReview) add(mm.doneReview);
+    return out;
+  }
+
+  function isMMListId(id) {
+    return id === MM_LIST_ID;
   }
 
   function mmStatusText() {
     if (!mm.token) return '未配置 Token · 有效期约 7 天';
     if (mmSyncing) return '同步中…';
     if (!mm.date) return '尚未同步';
-    const newCount = mm.items.filter((x) => x.isNew).length;
     const t = new Date(mm.syncedAt || Date.now());
     const p = (n) => String(n).padStart(2, '0');
-    let text = '今日 ' + mm.items.length + ' 词（新 ' + newCount + ' · 复 ' + (mm.items.length - newCount) + '）';
+    let text = '待完成 ' + mm.items.length +
+      ' · 新学完成 ' + mm.doneNew.length +
+      ' · 复习完成 ' + mm.doneReview.length;
     if (mm.progress && mm.progress.total) {
       text += ' · 墨墨 ' + mm.progress.finished + '/' + mm.progress.total;
     }
@@ -402,6 +432,18 @@
     });
   }
 
+  function parseTodayItems(res) {
+    const arr = res && res.data && res.data.today_items;
+    if (!Array.isArray(arr)) return null;
+    return arr.map((x) => ({
+      id: x.voc_id,
+      word: String(x.voc_spelling || '').trim(),
+      isNew: Boolean(x.is_new),
+      finished: Boolean(x.is_finished),
+      order: Number(x.order) || 0
+    })).filter((x) => x.word).sort((a, b) => a.order - b.order);
+  }
+
   async function syncMaimemo() {
     if (mmSyncing) return;
     if (!mm.token) {
@@ -414,23 +456,23 @@
     try {
       const res = await Promise.all([
         mmRequest('POST', '/memo/study/get_today_items', { is_finished: false, limit: 1000 }),
+        mmRequest('POST', '/memo/study/get_today_items', { is_finished: true, limit: 1000 }).catch(() => null),
         mmRequest('POST', '/memo/study/get_study_progress', {}).catch(() => null)
       ]);
-      const arr = (res[0] && res[0].data && res[0].data.today_items) || [];
-      const prog = res[1] && res[1].data && res[1].data.progress;
-      mm.items = arr.map((x) => ({
-        id: x.voc_id,
-        word: String(x.voc_spelling || '').trim(),
-        isNew: Boolean(x.is_new),
-        finished: Boolean(x.is_finished),
-        order: Number(x.order) || 0
-      })).filter((x) => x.word).sort((a, b) => a.order - b.order);
+      mm.items = parseTodayItems(res[0]) || [];
+      const done = parseTodayItems(res[1]);
+      if (done) {
+        mm.doneNew = done.filter((x) => x.isNew);
+        mm.doneReview = done.filter((x) => !x.isNew);
+      }
+      const prog = res[2] && res[2].data && res[2].data.progress;
       mm.progress = prog ? {
         finished: Number(prog.finished) || 0,
         total: Number(prog.total) || 0,
         time: Number(prog.study_time) || 0
       } : null;
       const prevDate = mm.date;
+      const wasMM = isMMListId(settings.listId);
       mm.date = todayStr();
       mm.syncedAt = Date.now();
       mm.failAt = 0;
@@ -440,7 +482,7 @@
         gmSet(KEY_PROGRESS, progressMap);
       }
       rebuildListSelect();
-      if (settings.listId === MM_LIST_ID) {
+      if (wasMM) {
         restoreQueue();
         render();
       }
@@ -454,7 +496,7 @@
     }
     if (ok) {
       updateMmStatus();
-      if (settings.listId === MM_LIST_ID) ensureDict();
+      if (isMMListId(settings.listId)) ensureDict();
     }
   }
 
@@ -521,7 +563,7 @@
       if (!res || !res.meaning) return;
       bingCache[word] = res.meaning;
       gmSet(KEY_BING, bingCache);
-      if (settings.listId === MM_LIST_ID) {
+      if (isMMListId(settings.listId)) {
         const list = currentList();
         const cur = list.words[queue[qpos]];
         if (cur && cur.word === word) render();
@@ -552,7 +594,7 @@
     if (await loadDictCache()) {
       dictLoading = false;
       updateMmStatus();
-      if (settings.listId === MM_LIST_ID) render();
+      if (isMMListId(settings.listId)) render();
       return;
     }
     updateMmStatus('正在下载词典（约 4MB）…');
@@ -577,7 +619,7 @@
         try { await idbSetTo('dict', 'cn', { ts: Date.now(), data }); } catch (err) { /* cache optional */ }
         dictLoading = false;
         updateMmStatus();
-        if (settings.listId === MM_LIST_ID) render();
+        if (isMMListId(settings.listId)) render();
         return;
       } catch (err) { /* try next source */ }
     }
@@ -585,7 +627,7 @@
     dictReady = true;
     dictLoading = false;
     updateMmStatus('词典下载失败，改用 Bing 翻译');
-    if (settings.listId === MM_LIST_ID) render();
+    if (isMMListId(settings.listId)) render();
   }
 
   function makeWord(parts) {
@@ -688,7 +730,7 @@
       return;
     }
     const item = list.words[queue[qpos]] || list.words[0];
-    const isMM = settings.listId === MM_LIST_ID;
+    const isMM = isMMListId(settings.listId);
     markEl.textContent = isMM && mm.marks ? (item.isNew ? '新' : '复') : '';
     wordEl.textContent = item.word;
     meanEl.textContent = item.meaning;
@@ -912,6 +954,61 @@
   let listSelect = null;
   let statusEl = null;
   let fileInput = null;
+  let deleteBtn = null;
+  let delArmId = '';
+  let delTimer = 0;
+
+  function canDeleteListId(id) {
+    if (!id || id === 'builtin' || id === MM_LIST_ID) return false;
+    if (id.indexOf('dir:') === 0) return true;
+    return customLists.some((l) => l.id === id);
+  }
+
+  function resetDeleteArm() {
+    if (delTimer) {
+      clearTimeout(delTimer);
+      delTimer = 0;
+    }
+    delArmId = '';
+    if (deleteBtn) deleteBtn.textContent = '删除词表';
+  }
+
+  function updateDeleteState() {
+    if (!deleteBtn) return;
+    deleteBtn.disabled = !canDeleteListId(settings.listId);
+    if (delArmId && delArmId !== settings.listId) resetDeleteArm();
+  }
+
+  function deleteCurrentList() {
+    const id = settings.listId;
+    if (!canDeleteListId(id)) return;
+    if (id.indexOf('dir:') === 0) {
+      resetDeleteArm();
+      updateStatus('文件夹词表请从文件夹里删除');
+      return;
+    }
+    if (delArmId !== id) {
+      delArmId = id;
+      deleteBtn.textContent = '确认删除';
+      if (delTimer) clearTimeout(delTimer);
+      delTimer = setTimeout(() => {
+        delTimer = 0;
+        if (delArmId === id) resetDeleteArm();
+      }, 3000);
+      return;
+    }
+    customLists = customLists.filter((l) => l.id !== id);
+    gmSet(KEY_LISTS, customLists);
+    delete progressMap[id];
+    gmSet(KEY_PROGRESS, progressMap);
+    settings.listId = 'builtin';
+    saveSettings();
+    resetDeleteArm();
+    rebuildListSelect();
+    restoreQueue();
+    render();
+    updateStatus('已删除词表');
+  }
 
   function rebuildListSelect() {
     if (!listSelect) return;
@@ -928,6 +1025,7 @@
       listSelect.appendChild(opt);
     });
     listSelect.value = settings.listId;
+    updateDeleteState();
   }
 
   function updateStatus(text) {
@@ -1222,7 +1320,7 @@
     panel = document.createElement('div');
     panel.id = 'mw-panel';
     panel.innerHTML =
-      '<div class="mp-head"><span>摸鱼背单词</span><button class="mp-x" title="关闭">×</button></div>' +
+      '<div class="mp-head"><span>墨鱼背单词</span><button class="mp-x" title="关闭">×</button></div>' +
       '<div class="mp-body">' +
         '<div class="mp-row"><div class="mp-label">样式</div><div class="mp-styles">' +
           '<button class="mp-btn" data-style="a">A 注释</button>' +
@@ -1242,6 +1340,7 @@
             '<button class="mp-btn mp-folder">读取文件夹</button>' +
             '<button class="mp-btn mp-import">导入文件</button>' +
             '<button class="mp-btn mp-remote">更新词表</button>' +
+            '<button class="mp-btn mp-del" disabled>删除词表</button>' +
           '</div>' +
           '<div class="mp-status"></div>' +
         '</div></div>' +
@@ -1253,6 +1352,11 @@
             '<a class="mp-btn mp-mm-open" href="' + MM_TOKEN_PAGE + '" target="_blank" rel="noopener">获取 Token</a>' +
           '</div>' +
           '<div class="mp-mm-status"></div>' +
+          '<div class="mp-toggles" style="margin:6px 0 0">' +
+            '<label><input type="checkbox" data-mm="pickPending">未学习</label>' +
+            '<label><input type="checkbox" data-mm="pickNew">今天新学</label>' +
+            '<label><input type="checkbox" data-mm="pickReview">复习过</label>' +
+          '</div>' +
           '<div class="mp-toggles" style="margin:6px 0 0">' +
             '<label><input type="checkbox" data-mm="auto">每天自动同步</label>' +
             '<label><input type="checkbox" data-mm="marks">显示新/复标记</label>' +
@@ -1282,13 +1386,14 @@
     listSelect = panel.querySelector('.mp-list');
     statusEl = panel.querySelector('.mp-status');
     mmStatusEl = panel.querySelector('.mp-mm-status');
+    deleteBtn = panel.querySelector('.mp-del');
     const mmTokenInput = panel.querySelector('.mp-mm-token');
     mmTokenInput.value = mm.token;
 
     panel.querySelector('.mp-mm-save').addEventListener('click', () => {
       mm.token = mmTokenInput.value.trim();
       gmSet(KEY_MM, mm);
-      if (!mm.token && settings.listId === MM_LIST_ID) {
+      if (!mm.token && isMMListId(settings.listId)) {
         settings.listId = 'builtin';
         saveSettings();
       }
@@ -1314,10 +1419,18 @@
 
     panel.querySelectorAll('input[data-mm]').forEach((checkbox) => {
       checkbox.addEventListener('change', () => {
-        mm[checkbox.dataset.mm] = checkbox.checked;
+        const key = checkbox.dataset.mm;
+        mm[key] = checkbox.checked;
         gmSet(KEY_MM, mm);
-        if (checkbox.dataset.mm === 'marks') render();
-        if (checkbox.dataset.mm === 'auto') maybeAutoSync();
+        if (key.indexOf('pick') === 0) {
+          rebuildListSelect();
+          if (isMMListId(settings.listId)) {
+            restoreQueue();
+            render();
+          }
+        }
+        if (key === 'marks') render();
+        if (key === 'auto') maybeAutoSync();
       });
     });
 
@@ -1373,14 +1486,17 @@
     listSelect.addEventListener('change', () => {
       settings.listId = listSelect.value;
       saveSettings();
+      resetDeleteArm();
+      updateDeleteState();
       restoreQueue();
       render();
-      if (settings.listId === MM_LIST_ID) ensureDict();
+      if (isMMListId(settings.listId)) ensureDict();
     });
 
     panel.querySelector('.mp-folder').addEventListener('click', chooseFolder);
     panel.querySelector('.mp-import').addEventListener('click', () => fileInput.click());
     panel.querySelector('.mp-remote').addEventListener('click', updateRemoteList);
+    deleteBtn.addEventListener('click', deleteCurrentList);
     fileInput.addEventListener('change', () => {
       const files = [...fileInput.files];
       fileInput.value = '';
@@ -1442,6 +1558,6 @@
   apply();
   place();
   loadFolderOnStart();
-  if (mm.token && settings.listId === MM_LIST_ID) ensureDict();
+  if (mm.token && isMMListId(settings.listId)) ensureDict();
   maybeAutoSync();
 })();
