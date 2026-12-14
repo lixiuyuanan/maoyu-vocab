@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         摸鱼背单词
 // @namespace    local.maoyu.vocab
-// @version      1.2.0
-// @description  透明底黑字单词浮层，四种样式可切换，点击/滚轮翻词，多词表分别记忆进度，支持本地文件夹词库、文件导入与 GitHub 远程词表
+// @version      1.3.0
+// @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；支持墨墨今日任务同步、本地词典与 Bing 翻译兜底
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -14,6 +14,8 @@
 // @connect      gh-proxy.com
 // @connect      gh-proxy.org
 // @connect      api.github.com
+// @connect      open.maimemo.com
+// @connect      cn.bing.com
 // @homepageURL  https://github.com/lixiuyuanan/maoyu-vocab
 // @supportURL   https://github.com/lixiuyuanan/maoyu-vocab/issues
 // @updateURL    https://gh-proxy.com/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/maoyu-vocab.user.js
@@ -30,6 +32,12 @@
   const KEY_CACHE = 'mw:dir-cache-v1';
   const KEY_POS = 'mw:pos-v1';
   const KEY_PROGRESS = 'mw:progress-v1';
+  const KEY_MM = 'mw:maimemo-v1';
+  const KEY_BING = 'mw:bing-v1';
+
+  const MM_BASE = 'https://open.maimemo.com/open/api/v1';
+  const MM_LIST_ID = 'maimemo:today';
+  const MM_TOKEN_PAGE = 'https://open.maimemo.com/open/api/v1/tokens/openapi';
 
   const HIT_EXTRA = 16;
   const REMOTE_LIST = {
@@ -43,6 +51,12 @@
     'https://cdn.jsdelivr.net/gh/lixiuyuanan/maoyu-vocab@main/words/cet4_recent.txt',
     'https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/cet4_recent.txt',
     'https://api.github.com/repos/lixiuyuanan/maoyu-vocab/contents/words/cet4_recent.txt?ref=main'
+  ];
+  const DICT_URLS = [
+    'https://gh-proxy.com/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/dict_cn.txt',
+    'https://gh-proxy.org/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/dict_cn.txt',
+    'https://cdn.jsdelivr.net/gh/lixiuyuanan/maoyu-vocab@main/words/dict_cn.txt',
+    'https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/dict_cn.txt'
   ];
 
   const DEFAULTS = {
@@ -120,6 +134,18 @@
   let savedPos = gmGet(KEY_POS, undefined);
   if (savedPos === undefined) savedPos = settings.pos || null;
   let progressMap = gmGet(KEY_PROGRESS, {});
+  let mm = gmGet(KEY_MM, null);
+  if (!mm || typeof mm !== 'object') mm = {};
+  mm = Object.assign({ token: '', auto: true, marks: true, date: '', syncedAt: 0, progress: null, items: [] }, mm);
+  mm.items = Array.isArray(mm.items) ? mm.items : [];
+  let bingCache = gmGet(KEY_BING, {});
+  if (!bingCache || typeof bingCache !== 'object') bingCache = {};
+  let bingTried = {};
+  let mmSyncing = false;
+  let dictMap = null;
+  let dictLoading = false;
+  let dictReady = false;
+  let mmStatusEl = null;
   let customLists = gmGet(KEY_LISTS, []);
   let dirCache = gmGet(KEY_CACHE, null);
   let dirNeedsAuth = false;
@@ -140,6 +166,9 @@
     #mw-root::after{content:"";position:absolute;left:-4px;right:-4px;top:100%;height:16px;}
     #mw-root .mw-sep{opacity:.55;}
     #mw-root .mw-mean{opacity:.78;}
+    #mw-root .mw-mark{opacity:.5;font-size:.85em;margin-right:.2em;}
+    #mw-root .mw-mark:empty{display:none;}
+    #mw-root.mw-b .mw-mark{display:none;}
     #mw-root .mw-progress{opacity:.45;font-variant-numeric:tabular-nums;margin-left:.35em;}
     #mw-root .mw-progress::before{content:"· ";}
     #mw-root.mw-b .mw-progress::before{content:"";}
@@ -157,6 +186,7 @@
 
     #mw-panel{position:fixed;top:16px;right:16px;width:304px;max-width:calc(100vw - 24px);background:#fff;
       color:#3a3a3a;border:1px solid #e6e6e6;border-radius:8px;z-index:2147483647;
+      max-height:calc(100vh - 32px);overflow:auto;
       font:12px/1.55 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;box-sizing:border-box;}
     #mw-panel *{box-sizing:border-box;}
     #mw-panel .mp-head{display:flex;align-items:center;justify-content:space-between;padding:9px 12px;
@@ -170,6 +200,10 @@
       padding:3px 8px;cursor:pointer;line-height:1.5;font-family:inherit;}
     #mw-panel .mp-btn:hover{border-color:#bbb;}
     #mw-panel .mp-btn.on{border-color:#888;color:#111;}
+    #mw-panel a.mp-btn{display:inline-block;text-decoration:none;text-align:center;}
+    #mw-panel .mp-mm-token{width:100%;font-size:11px;padding:3px 6px;border:1px solid #ddd;border-radius:4px;
+      font-family:inherit;color:#333;background:#fff;}
+    #mw-panel .mp-mm-status{font-size:10.5px;color:#999;margin-top:6px;line-height:1.5;word-break:break-all;}
     #mw-panel .mp-col{flex:1;min-width:0;}
     #mw-panel select{width:100%;font-size:11px;padding:3px 4px;border:1px solid #ddd;border-radius:4px;
       background:#fff;color:#333;font-family:inherit;}
@@ -221,6 +255,7 @@
     if (dirCache && Array.isArray(dirCache.lists)) {
       dirCache.lists.forEach((l) => { if (l && l.id && Array.isArray(l.words) && l.words.length) map[l.id] = l; });
     }
+    if (mm.token) map[MM_LIST_ID] = maimemoList();
     return map;
   }
 
@@ -279,6 +314,278 @@
 
   function saveSettings() {
     gmSet(KEY_SETTINGS, settings);
+  }
+
+  function todayStr() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  }
+
+  function dictLookup(word) {
+    if (!dictMap) return null;
+    return dictMap.get(String(word).toLowerCase()) || null;
+  }
+
+  function maimemoWords() {
+    return mm.items.map((it) => {
+      const entry = dictLookup(it.word);
+      return {
+        word: it.word,
+        phonetic: entry ? entry[0] : '',
+        meaning: entry ? entry[1] : (bingCache[it.word] || ''),
+        sentence: '',
+        isNew: Boolean(it.isNew)
+      };
+    }).filter((w) => w.word);
+  }
+
+  function maimemoList() {
+    return { id: MM_LIST_ID, name: '墨墨 · 今日任务', words: maimemoWords() };
+  }
+
+  function mmStatusText() {
+    if (!mm.token) return '未配置 Token · 有效期约 7 天';
+    if (mmSyncing) return '同步中…';
+    if (!mm.date) return '尚未同步';
+    const newCount = mm.items.filter((x) => x.isNew).length;
+    const t = new Date(mm.syncedAt || Date.now());
+    const p = (n) => String(n).padStart(2, '0');
+    let text = '今日 ' + mm.items.length + ' 词（新 ' + newCount + ' · 复 ' + (mm.items.length - newCount) + '）';
+    if (mm.progress && mm.progress.total) {
+      text += ' · 墨墨 ' + mm.progress.finished + '/' + mm.progress.total;
+    }
+    return text + ' · ' + p(t.getHours()) + ':' + p(t.getMinutes()) + ' 同步';
+  }
+
+  function updateMmStatus(text) {
+    if (mmStatusEl) mmStatusEl.textContent = text || mmStatusText();
+  }
+
+  function mmRequest(method, path, body) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        reject(new Error('需要 Tampermonkey 的跨域请求权限'));
+        return;
+      }
+      if (!mm.token) {
+        reject(new Error('未配置 Token'));
+        return;
+      }
+      GM_xmlhttpRequest({
+        method,
+        url: MM_BASE + path,
+        headers: {
+          'Authorization': 'Bearer ' + mm.token,
+          'Accept': 'application/json',
+          'Content-Type': 'application/json'
+        },
+        data: body === undefined ? undefined : JSON.stringify(body),
+        timeout: 20000,
+        onload: (res) => {
+          let data = null;
+          try { data = JSON.parse(res.responseText || '{}'); } catch (err) { data = null; }
+          if (res.status >= 200 && res.status < 300) {
+            resolve(data || {});
+            return;
+          }
+          if (res.status === 401) {
+            reject(new Error('Token 失效，请重新获取'));
+            return;
+          }
+          const info = data && (data.message || data.errors);
+          reject(new Error('HTTP ' + res.status + (info ? ' · ' + (typeof info === 'string' ? info : JSON.stringify(info)) : '')));
+        },
+        onerror: () => reject(new Error('网络错误')),
+        ontimeout: () => reject(new Error('请求超时'))
+      });
+    });
+  }
+
+  async function syncMaimemo() {
+    if (mmSyncing) return;
+    if (!mm.token) {
+      updateMmStatus('未配置 Token · 有效期约 7 天');
+      return;
+    }
+    mmSyncing = true;
+    updateMmStatus('同步中…');
+    let ok = false;
+    try {
+      const res = await Promise.all([
+        mmRequest('POST', '/memo/study/get_today_items', { is_finished: false, limit: 1000 }),
+        mmRequest('POST', '/memo/study/get_study_progress', {}).catch(() => null)
+      ]);
+      const arr = (res[0] && res[0].data && res[0].data.today_items) || [];
+      const prog = res[1] && res[1].data && res[1].data.progress;
+      mm.items = arr.map((x) => ({
+        id: x.voc_id,
+        word: String(x.voc_spelling || '').trim(),
+        isNew: Boolean(x.is_new),
+        finished: Boolean(x.is_finished),
+        order: Number(x.order) || 0
+      })).filter((x) => x.word).sort((a, b) => a.order - b.order);
+      mm.progress = prog ? {
+        finished: Number(prog.finished) || 0,
+        total: Number(prog.total) || 0,
+        time: Number(prog.study_time) || 0
+      } : null;
+      const prevDate = mm.date;
+      mm.date = todayStr();
+      mm.syncedAt = Date.now();
+      mm.failAt = 0;
+      gmSet(KEY_MM, mm);
+      if (prevDate && prevDate !== mm.date) {
+        delete progressMap[MM_LIST_ID];
+        gmSet(KEY_PROGRESS, progressMap);
+      }
+      rebuildListSelect();
+      if (settings.listId === MM_LIST_ID) {
+        restoreQueue();
+        render();
+      }
+      ok = true;
+    } catch (err) {
+      mm.failAt = Date.now();
+      gmSet(KEY_MM, mm);
+      updateMmStatus('同步失败：' + ((err && err.message) || String(err)));
+    } finally {
+      mmSyncing = false;
+    }
+    if (ok) {
+      updateMmStatus();
+      if (settings.listId === MM_LIST_ID) ensureDict();
+    }
+  }
+
+  function maybeAutoSync() {
+    if (!mm.token || !mm.auto) return;
+    if (mm.date === todayStr()) return;
+    if (mm.failAt && Date.now() - mm.failAt < 10 * 60 * 1000) return;
+    setTimeout(() => {
+      if (!mmSyncing) syncMaimemo();
+    }, 1500);
+  }
+
+  function bingLookup(word) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        reject(new Error('需要 Tampermonkey 的跨域请求权限'));
+        return;
+      }
+      const url = 'https://cn.bing.com/dict/SerpHoverTrans?q=' + encodeURIComponent(word) + '&mkt=zh-CN';
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url,
+        headers: { 'Accept': 'text/html,*/*' },
+        timeout: 12000,
+        onload: (res) => {
+          if (res.status < 200 || res.status >= 300) {
+            reject(new Error('HTTP ' + res.status));
+            return;
+          }
+          const text = res.responseText || '';
+          if (!text.trim()) {
+            resolve(null);
+            return;
+          }
+          try {
+            const doc = new DOMParser().parseFromString(text, 'text/html');
+            const attr = doc.querySelector('.ht_attr');
+            const phonetic = attr ? attr.textContent.replace(/[[\]]/g, '').trim() : '';
+            const parts = [];
+            doc.querySelectorAll('li').forEach((li) => {
+              const pos = li.querySelector('.ht_pos');
+              const trs = li.querySelector('.ht_trs');
+              const tr = trs ? trs.textContent.trim() : '';
+              if (!tr) return;
+              parts.push((pos ? pos.textContent.trim() + ' ' : '') + tr);
+            });
+            let meaning = parts.join(' / ');
+            if (meaning.length > 80) meaning = meaning.slice(0, 79) + '…';
+            resolve(meaning ? { phonetic, meaning } : null);
+          } catch (err) {
+            resolve(null);
+          }
+        },
+        onerror: () => reject(new Error('网络错误')),
+        ontimeout: () => reject(new Error('超时'))
+      });
+    });
+  }
+
+  function maybeBing(word) {
+    if (!dictReady || !word || bingCache[word] || bingTried[word]) return;
+    bingTried[word] = true;
+    bingLookup(word).then((res) => {
+      if (!res || !res.meaning) return;
+      bingCache[word] = res.meaning;
+      gmSet(KEY_BING, bingCache);
+      if (settings.listId === MM_LIST_ID) {
+        const list = currentList();
+        const cur = list.words[queue[qpos]];
+        if (cur && cur.word === word) render();
+      }
+    }).catch(() => { /* ignore */ });
+  }
+
+  async function loadDictCache() {
+    try {
+      const rec = await idbGetFrom('dict', 'cn');
+      if (rec && rec.data) {
+        const map = new Map();
+        Object.keys(rec.data).forEach((k) => map.set(k, rec.data[k]));
+        dictMap = map.size ? map : null;
+      }
+    } catch (err) { /* ignore */ }
+    if (dictMap) {
+      dictReady = true;
+      return true;
+    }
+    return false;
+  }
+
+  async function ensureDict() {
+    if (dictReady || dictLoading) return;
+    dictLoading = true;
+    updateMmStatus('正在加载词典…');
+    if (await loadDictCache()) {
+      dictLoading = false;
+      updateMmStatus();
+      if (settings.listId === MM_LIST_ID) render();
+      return;
+    }
+    updateMmStatus('正在下载词典（约 4MB）…');
+    for (let i = 0; i < DICT_URLS.length; i += 1) {
+      try {
+        const text = await gmFetch(DICT_URLS[i], 120000);
+        const map = new Map();
+        const lines = text.split(/\r?\n/);
+        for (let j = 0; j < lines.length; j += 1) {
+          const line = lines[j];
+          if (!line || line.charCodeAt(0) === 35) continue;
+          const a = line.indexOf('|');
+          if (a <= 0) continue;
+          const b = line.indexOf('|', a + 1);
+          if (b <= a) continue;
+          map.set(line.slice(0, a).toLowerCase(), [line.slice(a + 1, b), line.slice(b + 1)]);
+        }
+        if (!map.size) throw new Error('词典为空');
+        dictMap = map;
+        dictReady = true;
+        const data = Object.fromEntries(map);
+        try { await idbSetTo('dict', 'cn', { ts: Date.now(), data }); } catch (err) { /* cache optional */ }
+        dictLoading = false;
+        updateMmStatus();
+        if (settings.listId === MM_LIST_ID) render();
+        return;
+      } catch (err) { /* try next source */ }
+    }
+    dictMap = new Map();
+    dictReady = true;
+    dictLoading = false;
+    updateMmStatus('词典下载失败，改用 Bing 翻译');
+    if (settings.listId === MM_LIST_ID) render();
   }
 
   function makeWord(parts) {
@@ -359,11 +666,13 @@
   const root = document.createElement('div');
   root.id = 'mw-root';
   root.innerHTML =
+    '<span class="mw-mark"></span>' +
     '<span class="mw-word"></span>' +
     '<span class="mw-sep"> · </span>' +
     '<span class="mw-mean"></span>' +
     '<span class="mw-progress"></span>';
 
+  const markEl = root.querySelector('.mw-mark');
   const wordEl = root.querySelector('.mw-word');
   const meanEl = root.querySelector('.mw-mean');
   const progressEl = root.querySelector('.mw-progress');
@@ -372,16 +681,24 @@
     ensureQueue();
     const list = currentList();
     if (!list.words.length) {
+      markEl.textContent = '';
       wordEl.textContent = '词库为空';
       meanEl.textContent = '';
       progressEl.textContent = '';
       return;
     }
     const item = list.words[queue[qpos]] || list.words[0];
+    const isMM = settings.listId === MM_LIST_ID;
+    markEl.textContent = isMM && mm.marks ? (item.isNew ? '新' : '复') : '';
     wordEl.textContent = item.word;
     meanEl.textContent = item.meaning;
-    progressEl.textContent = (qpos + 1) + '/' + queue.length;
+    let prog = (qpos + 1) + '/' + queue.length;
+    if (isMM && mm.progress && mm.progress.total) {
+      prog += ' · 墨墨 ' + mm.progress.finished + '/' + mm.progress.total;
+    }
+    progressEl.textContent = prog;
     saveProgress();
+    if (isMM && !item.meaning) maybeBing(item.word);
   }
 
   function nextWord() {
@@ -599,7 +916,10 @@
   function rebuildListSelect() {
     if (!listSelect) return;
     const map = listMap();
-    if (!map[settings.listId]) settings.listId = 'builtin';
+    if (!map[settings.listId]) {
+      settings.listId = 'builtin';
+      saveSettings();
+    }
     listSelect.innerHTML = '';
     Object.values(map).forEach((l) => {
       const opt = document.createElement('option');
@@ -626,29 +946,40 @@
 
   function idb() {
     return new Promise((resolve, reject) => {
-      const req = indexedDB.open('mw-fs', 1);
+      const req = indexedDB.open('mw-fs', 2);
       req.onupgradeneeded = () => {
-        if (!req.result.objectStoreNames.contains('handles')) req.result.createObjectStore('handles');
+        const db = req.result;
+        if (!db.objectStoreNames.contains('handles')) db.createObjectStore('handles');
+        if (!db.objectStoreNames.contains('dict')) db.createObjectStore('dict');
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error('存储被其他标签页占用，请刷新后重试'));
     });
   }
 
-  function idbGet(key) {
+  function idbGetFrom(store, key) {
     return idb().then((db) => new Promise((resolve, reject) => {
-      const tx = db.transaction('handles', 'readonly').objectStore('handles').get(key);
-      tx.onsuccess = () => resolve(tx.result);
-      tx.onerror = () => reject(tx.error);
+      const tx = db.transaction(store, 'readonly').objectStore(store).get(key);
+      tx.onsuccess = () => { resolve(tx.result); db.close(); };
+      tx.onerror = () => { reject(tx.error); db.close(); };
     }));
   }
 
-  function idbSet(key, value) {
+  function idbSetTo(store, key, value) {
     return idb().then((db) => new Promise((resolve, reject) => {
-      const tx = db.transaction('handles', 'readwrite').objectStore('handles').put(value, key);
-      tx.onsuccess = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      const tx = db.transaction(store, 'readwrite').objectStore(store).put(value, key);
+      tx.onsuccess = () => { resolve(); db.close(); };
+      tx.onerror = () => { reject(tx.error); db.close(); };
     }));
+  }
+
+  function idbGet(key) {
+    return idbGetFrom('handles', key);
+  }
+
+  function idbSet(key, value) {
+    return idbSetTo('handles', key, value);
   }
 
   async function readFolder(handle, requestPermission) {
@@ -768,13 +1099,13 @@
     updateStatus('已导入 ' + added.length + ' 个词表');
   }
 
-  function gmFetch(url) {
+  function gmFetch(url, timeout) {
     return new Promise((resolve, reject) => {
       if (typeof GM_xmlhttpRequest === 'function') {
         GM_xmlhttpRequest({
           method: 'GET',
           url,
-          timeout: 15000,
+          timeout: timeout || 15000,
           onload: (res) => {
             if (res.status >= 200 && res.status < 300) resolve(res.responseText);
             else reject(new Error('HTTP ' + res.status));
@@ -877,6 +1208,10 @@
     panel.querySelectorAll('input[data-k]').forEach((input) => {
       input.checked = Boolean(settings[input.dataset.k]);
     });
+    panel.querySelectorAll('input[data-mm]').forEach((input) => {
+      input.checked = Boolean(mm[input.dataset.mm]);
+    });
+    updateMmStatus();
     rebuildListSelect();
     syncSites();
     updateStatus();
@@ -910,6 +1245,19 @@
           '</div>' +
           '<div class="mp-status"></div>' +
         '</div></div>' +
+        '<div class="mp-row"><div class="mp-label">墨墨</div><div class="mp-col">' +
+          '<input type="password" class="mp-mm-token" placeholder="粘贴墨墨 Token" autocomplete="off">' +
+          '<div class="mp-actions">' +
+            '<button class="mp-btn mp-mm-save">保存</button>' +
+            '<button class="mp-btn mp-mm-sync">立即同步</button>' +
+            '<a class="mp-btn mp-mm-open" href="' + MM_TOKEN_PAGE + '" target="_blank" rel="noopener">获取 Token</a>' +
+          '</div>' +
+          '<div class="mp-mm-status"></div>' +
+          '<div class="mp-toggles" style="margin:6px 0 0">' +
+            '<label><input type="checkbox" data-mm="auto">每天自动同步</label>' +
+            '<label><input type="checkbox" data-mm="marks">显示新/复标记</label>' +
+          '</div>' +
+        '</div></div>' +
         '<div class="mp-row"><div class="mp-label">网站</div><div class="mp-col">' +
           '<label class="mp-check"><input type="checkbox" class="mp-listonly"> 仅在指定网站显示</label>' +
           '<div class="mp-site-line"><span class="mp-host"></span><button class="mp-btn mp-site-add">加入当前网站</button></div>' +
@@ -933,6 +1281,45 @@
 
     listSelect = panel.querySelector('.mp-list');
     statusEl = panel.querySelector('.mp-status');
+    mmStatusEl = panel.querySelector('.mp-mm-status');
+    const mmTokenInput = panel.querySelector('.mp-mm-token');
+    mmTokenInput.value = mm.token;
+
+    panel.querySelector('.mp-mm-save').addEventListener('click', () => {
+      mm.token = mmTokenInput.value.trim();
+      gmSet(KEY_MM, mm);
+      if (!mm.token && settings.listId === MM_LIST_ID) {
+        settings.listId = 'builtin';
+        saveSettings();
+      }
+      rebuildListSelect();
+      restoreQueue();
+      render();
+      if (mm.token) {
+        updateMmStatus('已保存，正在测试…');
+        syncMaimemo();
+      } else {
+        updateMmStatus();
+      }
+    });
+
+    panel.querySelector('.mp-mm-sync').addEventListener('click', () => {
+      if (!mm.token) {
+        mm.token = mmTokenInput.value.trim();
+        gmSet(KEY_MM, mm);
+        rebuildListSelect();
+      }
+      syncMaimemo();
+    });
+
+    panel.querySelectorAll('input[data-mm]').forEach((checkbox) => {
+      checkbox.addEventListener('change', () => {
+        mm[checkbox.dataset.mm] = checkbox.checked;
+        gmSet(KEY_MM, mm);
+        if (checkbox.dataset.mm === 'marks') render();
+        if (checkbox.dataset.mm === 'auto') maybeAutoSync();
+      });
+    });
 
     panel.querySelector('.mp-x').addEventListener('click', () => {
       panel.style.display = 'none';
@@ -988,6 +1375,7 @@
       saveSettings();
       restoreQueue();
       render();
+      if (settings.listId === MM_LIST_ID) ensureDict();
     });
 
     panel.querySelector('.mp-folder').addEventListener('click', chooseFolder);
@@ -1045,6 +1433,7 @@
     GM_registerMenuCommand('隐藏 / 显示', toggleHidden);
     GM_registerMenuCommand('下一个词', nextWord);
     GM_registerMenuCommand('更新词表（GitHub）', updateRemoteList);
+    GM_registerMenuCommand('同步墨墨今日任务', syncMaimemo);
   }
 
   document.documentElement.appendChild(root);
@@ -1053,4 +1442,6 @@
   apply();
   place();
   loadFolderOnStart();
+  if (mm.token && settings.listId === MM_LIST_ID) ensureDict();
+  maybeAutoSync();
 })();
