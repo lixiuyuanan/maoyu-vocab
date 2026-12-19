@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         墨鱼背单词
 // @namespace    local.maoyu.vocab
-// @version      1.4.0
+// @version      1.4.1
 // @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；墨墨待完成/新学完成/复习完成三词库，网页端背词并同步回墨墨，本地词典与 Bing 翻译兜底
 // @match        *://*/*
 // @grant        GM_getValue
@@ -748,8 +748,18 @@
     );
   }
 
+  function readWebToken() {
+    if (!/(^|\.)maimemo\.com$/i.test(location.hostname)) return '';
+    try {
+      const m = document.cookie.match(/(?:^|;\s*)userToken=([^;]+)/);
+      return m ? decodeURIComponent(m[1]).trim() : '';
+    } catch (err) {
+      return '';
+    }
+  }
+
   function wsStatusText() {
-    if (!mm.wsToken) return '未配置网页 Token · 从墨墨网页版「开始学习」抓取';
+    if (!mm.wsToken) return '未配置网页 Token · 在墨墨网页版登录后点「读取网页 Token」';
     if (wsState === 'connecting') return '连接中…';
     if (wsState === 'ready') {
       if (wsPhase === 'done') return '今日队列已学完';
@@ -997,8 +1007,19 @@
 
   async function wsStart(forceReconnect) {
     if (!mm.wsToken) {
+      const cookieToken = readWebToken();
+      if (cookieToken) {
+        mm.wsToken = cookieToken;
+        gmSet(KEY_MM, mm);
+        if (wsStatusEl) {
+          const inp = panel && panel.querySelector('.mp-mm-wstoken');
+          if (inp) inp.value = cookieToken;
+        }
+      }
+    }
+    if (!mm.wsToken) {
       updateWsStatus();
-      updateStatus('先粘贴网页 Token 并保存');
+      updateStatus('先粘贴网页 Token 或点「读取网页 Token」');
       return;
     }
     if (!forceReconnect && wsState === 'ready' && ws && ws.readyState === 1) return;
@@ -2036,6 +2057,7 @@
           '<input type="password" class="mp-mm-wstoken" placeholder="粘贴网页版 ws_token" autocomplete="off">' +
           '<div class="mp-actions">' +
             '<button class="mp-btn mp-mm-wssave">保存并连接</button>' +
+            '<button class="mp-btn mp-mm-wsfetch">读取网页 Token</button>' +
             '<button class="mp-btn mp-mm-wsstop">断开</button>' +
             '<a class="mp-btn mp-mm-wsopen" href="' + MM_WEB_PAGE + '" target="_blank" rel="noopener">打开墨墨网页版</a>' +
           '</div>' +
@@ -2104,6 +2126,33 @@
       } else {
         updateWsStatus();
       }
+    });
+
+    panel.querySelector('.mp-mm-wsfetch').addEventListener('click', () => {
+      const tok = readWebToken();
+      if (!tok) {
+        updateWsStatus('当前页面不是墨墨网页版，请先点「打开墨墨网页版」登录');
+        return;
+      }
+      wsTokenInput.value = tok;
+      mm.wsToken = tok;
+      gmSet(KEY_MM, mm);
+      settings.listId = MM_WS_LIST_ID;
+      saveSettings();
+      wsClose();
+      wsBusy = false;
+      wsWord = null;
+      wsPhase = 'recall';
+      wsState = 'idle';
+      wsLastError = '';
+      rebuildListSelect();
+      restoreQueue();
+      render();
+      apply();
+      updateWsStatus('连接中…');
+      wsStart(true).then(() => {
+        if (wsState === 'ready') updateStatus('网页端已连接');
+      });
     });
 
     panel.querySelector('.mp-mm-wsstop').addEventListener('click', () => {
@@ -2339,6 +2388,15 @@
   place();
   loadFolderOnStart();
   if (mm.token && isMMListId(settings.listId)) ensureDict();
-  if (mm.wsToken && isMMWsListId(settings.listId)) wsStart();
+  if (isMMWsListId(settings.listId)) {
+    if (!mm.wsToken) {
+      const cookieToken = readWebToken();
+      if (cookieToken) {
+        mm.wsToken = cookieToken;
+        gmSet(KEY_MM, mm);
+      }
+    }
+    if (mm.wsToken) wsStart();
+  }
   maybeAutoSync();
 })();
