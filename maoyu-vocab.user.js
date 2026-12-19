@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         墨鱼背单词
 // @namespace    local.maoyu.vocab
-// @version      1.4.2
+// @version      1.4.3
 // @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；墨墨待完成/新学完成/复习完成三词库，网页端背词并同步回墨墨，本地词典与 Bing 翻译兜底
 // @match        *://*/*
 // @grant        GM_getValue
@@ -1059,26 +1059,9 @@
     if (btn) btn.textContent = '太简单';
   }
 
-  function wsRate(key) {
+  function wsRate(key, byClick) {
     if (!wsWord || wsPhase !== 'reveal' || wsBusy) return;
-    if (key === '4') {
-      if (wsWellArmed) {
-        wsDisarmWell();
-        wsSubmit(MM_WS_RATE['4'].value);
-      } else {
-        wsWellArmed = 1;
-        const btn = root.querySelector('.mw-rate[data-rate="4"]');
-        if (btn) btn.textContent = '确认?';
-        updateStatus('再按一次 4 或再点一次确认「太简单」');
-        if (wsWellTimer) clearTimeout(wsWellTimer);
-        wsWellTimer = setTimeout(() => {
-          wsWellTimer = 0;
-          wsWellArmed = 0;
-          if (btn) btn.textContent = '太简单';
-        }, 2000);
-      }
-      return;
-    }
+    if (key === '4' && !byClick) return;
     wsDisarmWell();
     wsSubmit(MM_WS_RATE[key].value);
   }
@@ -1375,10 +1358,10 @@
     '<span class="mw-sep"> · </span>' +
     '<span class="mw-mean"></span>' +
     '<span class="mw-rates">' +
-      '<button class="mw-rate" type="button" data-rate="1" title="认识 (1)">认识</button>' +
-      '<button class="mw-rate" type="button" data-rate="2" title="模糊 (2)">模糊</button>' +
-      '<button class="mw-rate" type="button" data-rate="3" title="忘记 (3)">忘记</button>' +
-      '<button class="mw-rate" type="button" data-rate="4" title="太简单 (4，再点一次确认)">太简单</button>' +
+      '<button class="mw-rate" type="button" data-rate="1" title="认识 (Z)">认识</button>' +
+      '<button class="mw-rate" type="button" data-rate="2" title="模糊 (X)">模糊</button>' +
+      '<button class="mw-rate" type="button" data-rate="3" title="忘记 (C)">忘记</button>' +
+      '<button class="mw-rate" type="button" data-rate="4" title="太简单（仅点击）">太简单</button>' +
     '</span>' +
     '<span class="mw-progress"></span>';
 
@@ -1492,11 +1475,7 @@
   }
 
   function shouldShow() {
-    if (isMMWsListId(settings.listId)) return true;
-    if (!settings.revealNear) return true;
-    if (panel && panel.style.display === 'block') return true;
-    if (drag) return true;
-    return nearCursor;
+    return true;
   }
 
   function apply() {
@@ -1620,7 +1599,7 @@
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      wsRate(btn.dataset.rate);
+      wsRate(btn.dataset.rate, true);
     });
   });
 
@@ -1676,7 +1655,7 @@
   root.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    prevWord();
+    openPanel();
   });
 
   let wheelAcc = 0;
@@ -2055,6 +2034,8 @@
     panel.querySelectorAll('input[data-k]').forEach((input) => {
       input.checked = Boolean(settings[input.dataset.k]);
     });
+    const footTip = panel.querySelector('.mp-foot span');
+    if (footTip) footTip.textContent = '右键浮层设置 · Alt+W 隐藏';
     panel.querySelectorAll('input[data-mm]').forEach((input) => {
       input.checked = Boolean(mm[input.dataset.mm]);
     });
@@ -2130,11 +2111,10 @@
           '<div class="mp-sites"></div>' +
         '</div></div>' +
         '<div class="mp-toggles">' +
-          '<label><input type="checkbox" data-k="revealNear">靠近时显示</label>' +
           '<label><input type="checkbox" data-k="invertDark">深色页面反白</label>' +
           '<label><input type="checkbox" data-k="progress">显示进度</label>' +
         '</div>' +
-        '<div class="mp-foot"><button class="mp-btn mp-reset">重置位置</button><span>Alt+Shift+W 设置 · Alt+W 隐藏</span></div>' +
+        '<div class="mp-foot"><button class="mp-btn mp-reset">重置位置</button><span>右键浮层设置 · Alt+W 隐藏</span></div>' +
       '</div>';
 
     const input = document.createElement('input');
@@ -2394,21 +2374,23 @@
 
   window.addEventListener('keydown', (e) => {
     if (!isMMWsListId(settings.listId)) return;
-    if (!rootHover) return;
+    if (!rootHover && !root.matches(':hover')) return;
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     const tag = e.target && e.target.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
-    if (wsPhase === 'recall' && (e.key === ' ' || e.key === 'Enter')) {
+    if (wsPhase === 'recall' && (e.key === ' ' || e.key === 'Enter' || e.code === 'Space' || e.code === 'NumpadEnter')) {
       e.preventDefault();
       e.stopPropagation();
       wsReveal();
       return;
     }
     if (wsPhase !== 'reveal') return;
-    if (e.key >= '1' && e.key <= '4') {
+    const k = e.key.toLowerCase();
+    const mapped = k === 'z' ? '1' : (k === 'x' ? '2' : (k === 'c' ? '3' : (e.key >= '1' && e.key <= '3' ? e.key : '')));
+    if (mapped) {
       e.preventDefault();
       e.stopPropagation();
-      wsRate(e.key);
+      wsRate(mapped);
       return;
     }
     if (e.key === 'Backspace' || e.key === 'ArrowLeft') {
@@ -2421,9 +2403,6 @@
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('设置', openPanel);
     GM_registerMenuCommand('隐藏 / 显示', toggleHidden);
-    GM_registerMenuCommand('下一个词', nextWord);
-    GM_registerMenuCommand('更新词表（GitHub）', updateRemoteList);
-    GM_registerMenuCommand('同步墨墨今日任务', syncMaimemo);
     GM_registerMenuCommand('连接墨墨网页端', () => wsStart(true));
   }
 
