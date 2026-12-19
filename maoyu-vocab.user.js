@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         墨鱼背单词
 // @namespace    local.maoyu.vocab
-// @version      1.4.5
-// @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；墨墨待完成/新学完成/复习完成三词库，网页端背词并同步回墨墨，本地词典与 Bing 翻译兜底
+// @version      1.4.6
+// @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；墨墨网页端背词并同步回墨墨，缺词 Bing 翻译兜底
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -14,7 +14,6 @@
 // @connect      gh-proxy.com
 // @connect      gh-proxy.org
 // @connect      api.github.com
-// @connect      open.maimemo.com
 // @connect      cn.bing.com
 // @homepageURL  https://github.com/lixiuyuanan/maoyu-vocab
 // @supportURL   https://github.com/lixiuyuanan/maoyu-vocab/issues
@@ -35,10 +34,7 @@
   const KEY_MM = 'mw:maimemo-v1';
   const KEY_BING = 'mw:bing-v1';
 
-  const MM_BASE = 'https://open.maimemo.com/open/api/v1';
-  const MM_LIST_ID = 'maimemo:today';
   const MM_WS_LIST_ID = 'maimemo:ws';
-  const MM_TOKEN_PAGE = 'https://open.maimemo.com/open/api/v1/tokens/openapi';
   const MM_WEB_PAGE = 'https://www.maimemo.com/';
   const MM_WS_URL = 'wss://tc-apis.maimemo.com/study/ws/webstudy';
   const MM_WS_EV = { READY: 1, PING: 2, INIT: 1001, GET_WORD: 1002, SUBMIT: 1003 };
@@ -62,13 +58,6 @@
     'https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/cet4_recent.txt',
     'https://api.github.com/repos/lixiuyuanan/maoyu-vocab/contents/words/cet4_recent.txt?ref=main'
   ];
-  const DICT_URLS = [
-    'https://gh-proxy.com/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/dict_cn.txt',
-    'https://gh-proxy.org/https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/dict_cn.txt',
-    'https://cdn.jsdelivr.net/gh/lixiuyuanan/maoyu-vocab@main/words/dict_cn.txt',
-    'https://raw.githubusercontent.com/lixiuyuanan/maoyu-vocab/main/words/dict_cn.txt'
-  ];
-
   const DEFAULTS = {
     style: 'a',
     size: 11,
@@ -148,23 +137,11 @@
   let progressMap = gmGet(KEY_PROGRESS, {});
   let mm = gmGet(KEY_MM, null);
   if (!mm || typeof mm !== 'object') mm = {};
-  mm = Object.assign({
-    token: '', wsToken: '', auto: true, marks: true, date: '', syncedAt: 0, progress: null,
-    items: [], doneNew: [], doneReview: [],
-    pickPending: true, pickNew: true, pickReview: true
-  }, mm);
+  mm = Object.assign({ wsToken: '' }, mm);
   mm.wsToken = typeof mm.wsToken === 'string' ? mm.wsToken : '';
-  mm.items = Array.isArray(mm.items) ? mm.items : [];
-  mm.doneNew = Array.isArray(mm.doneNew) ? mm.doneNew : [];
-  mm.doneReview = Array.isArray(mm.doneReview) ? mm.doneReview : [];
   let bingCache = gmGet(KEY_BING, {});
   if (!bingCache || typeof bingCache !== 'object') bingCache = {};
   let bingTried = {};
-  let mmSyncing = false;
-  let dictMap = null;
-  let dictLoading = false;
-  let dictReady = false;
-  let mmStatusEl = null;
   let wsStatusEl = null;
   let ws = null;
   let wsState = 'idle';
@@ -233,7 +210,7 @@
     #mw-root.mw-invert,#mw-root.mw-c.mw-invert,#mw-root.mw-e.mw-invert{color:rgba(255,255,255,.8);}
     #mw-root.mw-c.mw-invert{border-left-color:rgba(255,255,255,.25);}
 
-    #mw-panel{position:fixed;top:16px;right:16px;width:304px;max-width:calc(100vw - 24px);background:#fff;
+    #mw-panel{position:fixed;top:16px;right:16px;width:365px;max-width:calc(100vw - 24px);background:#fff;
       color:#3a3a3a;border:1px solid #e6e6e6;border-radius:8px;z-index:2147483647;
       max-height:calc(100vh - 32px);overflow:auto;
       font:12px/1.55 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;box-sizing:border-box;}
@@ -251,12 +228,9 @@
     #mw-panel .mp-btn.on{border-color:#888;color:#111;}
     #mw-panel .mp-btn:disabled{color:#bbb;border-color:#eee;cursor:default;}
     #mw-panel a.mp-btn{display:inline-block;text-decoration:none;text-align:center;}
-    #mw-panel .mp-mm-token{width:100%;font-size:11px;padding:3px 6px;border:1px solid #ddd;border-radius:4px;
-      font-family:inherit;color:#333;background:#fff;}
     #mw-panel .mp-mm-status{font-size:10.5px;color:#999;margin-top:6px;line-height:1.5;word-break:break-all;}
-    #mw-panel .mp-mm-sep{font-size:10.5px;color:#888;margin:8px 0 5px;padding-top:7px;border-top:1px solid #f0f0f0;}
     #mw-panel .mp-mm-wstoken{width:100%;font-size:11px;padding:3px 6px;border:1px solid #ddd;border-radius:4px;
-      font-family:inherit;color:#333;background:#fff;}
+      font-family:inherit;color:#333;background:#fff;margin-top:6px;}
     #mw-panel .mp-col{flex:1;min-width:0;}
     #mw-panel select{width:100%;font-size:11px;padding:3px 4px;border:1px solid #ddd;border-radius:4px;
       background:#fff;color:#333;font-family:inherit;}
@@ -277,6 +251,11 @@
     #mw-panel .mp-foot{display:flex;align-items:center;justify-content:space-between;
       border-top:1px solid #f0f0f0;padding-top:8px;font-size:10.5px;color:#aaa;}
     #mw-panel .mp-foot .mp-btn{font-size:10.5px;}
+    #mw-panel .mp-foot .mp-help{margin-left:auto;margin-right:8px;}
+    #mw-panel .mp-help-box{border-top:1px solid #f0f0f0;padding:9px 12px 11px;font-size:11px;color:#555;line-height:1.6;}
+    #mw-panel .mp-help-title{font-weight:600;color:#444;margin:2px 0 3px;}
+    #mw-panel .mp-help-title+.mp-help-text{margin-bottom:8px;}
+    #mw-panel .mp-help-text{color:#666;}
   `;
 
   addStyle(CSS);
@@ -308,11 +287,8 @@
     if (dirCache && Array.isArray(dirCache.lists)) {
       dirCache.lists.forEach((l) => { if (l && l.id && Array.isArray(l.words) && l.words.length) map[l.id] = l; });
     }
-    if (mm.token) {
-      map[MM_LIST_ID] = maimemoListOf(MM_LIST_ID, '墨墨 · 今日', mmSelectedItems());
-    }
     if (mm.wsToken) {
-      map[MM_WS_LIST_ID] = maimemoListOf(MM_WS_LIST_ID, '墨墨 · 网页背词', []);
+      map[MM_WS_LIST_ID] = { id: MM_WS_LIST_ID, name: '墨墨 · 网页背词', words: [] };
     }
     return map;
   }
@@ -374,192 +350,8 @@
     gmSet(KEY_SETTINGS, settings);
   }
 
-  function todayStr() {
-    const d = new Date();
-    const p = (n) => String(n).padStart(2, '0');
-    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
-  }
-
-  function dictLookup(word) {
-    if (!dictMap) return null;
-    return dictMap.get(String(word).toLowerCase()) || null;
-  }
-
-  function maimemoWords(items) {
-    return items.map((it) => {
-      const entry = dictLookup(it.word);
-      return {
-        word: it.word,
-        phonetic: entry ? entry[0] : '',
-        meaning: entry ? entry[1] : (bingCache[it.word] || ''),
-        sentence: '',
-        isNew: Boolean(it.isNew)
-      };
-    }).filter((w) => w.word);
-  }
-
-  function maimemoListOf(id, name, items) {
-    return { id, name, words: maimemoWords(items) };
-  }
-
-  function mmSelectedItems() {
-    const out = [];
-    const seen = {};
-    const add = (items) => {
-      items.forEach((it) => {
-        if (!it.word || seen[it.word]) return;
-        seen[it.word] = true;
-        out.push(it);
-      });
-    };
-    if (mm.pickPending) add(mm.items);
-    if (mm.pickNew) add(mm.doneNew);
-    if (mm.pickReview) add(mm.doneReview);
-    return out;
-  }
-
-  function isMMListId(id) {
-    return id === MM_LIST_ID;
-  }
-
   function isMMWsListId(id) {
     return id === MM_WS_LIST_ID;
-  }
-
-  function mmStatusText() {
-    if (!mm.token) return '未配置 Token · 有效期约 7 天';
-    if (mmSyncing) return '同步中…';
-    if (!mm.date) return '尚未同步';
-    const t = new Date(mm.syncedAt || Date.now());
-    const p = (n) => String(n).padStart(2, '0');
-    let text = '待完成 ' + mm.items.length +
-      ' · 新学完成 ' + mm.doneNew.length +
-      ' · 复习完成 ' + mm.doneReview.length;
-    if (mm.progress && mm.progress.total) {
-      text += ' · 墨墨 ' + mm.progress.finished + '/' + mm.progress.total;
-    }
-    return text + ' · ' + p(t.getHours()) + ':' + p(t.getMinutes()) + ' 同步';
-  }
-
-  function updateMmStatus(text) {
-    if (mmStatusEl) mmStatusEl.textContent = text || mmStatusText();
-  }
-
-  function mmRequest(method, path, body) {
-    return new Promise((resolve, reject) => {
-      if (typeof GM_xmlhttpRequest !== 'function') {
-        reject(new Error('需要 Tampermonkey 的跨域请求权限'));
-        return;
-      }
-      if (!mm.token) {
-        reject(new Error('未配置 Token'));
-        return;
-      }
-      GM_xmlhttpRequest({
-        method,
-        url: MM_BASE + path,
-        headers: {
-          'Authorization': 'Bearer ' + mm.token,
-          'Accept': 'application/json',
-          'Content-Type': 'application/json'
-        },
-        data: body === undefined ? undefined : JSON.stringify(body),
-        timeout: 20000,
-        onload: (res) => {
-          let data = null;
-          try { data = JSON.parse(res.responseText || '{}'); } catch (err) { data = null; }
-          if (res.status >= 200 && res.status < 300) {
-            resolve(data || {});
-            return;
-          }
-          if (res.status === 401) {
-            reject(new Error('Token 失效，请重新获取'));
-            return;
-          }
-          const info = data && (data.message || data.errors);
-          reject(new Error('HTTP ' + res.status + (info ? ' · ' + (typeof info === 'string' ? info : JSON.stringify(info)) : '')));
-        },
-        onerror: () => reject(new Error('网络错误')),
-        ontimeout: () => reject(new Error('请求超时'))
-      });
-    });
-  }
-
-  function parseTodayItems(res) {
-    const arr = res && res.data && res.data.today_items;
-    if (!Array.isArray(arr)) return null;
-    return arr.map((x) => ({
-      id: x.voc_id,
-      word: String(x.voc_spelling || '').trim(),
-      isNew: Boolean(x.is_new),
-      finished: Boolean(x.is_finished),
-      order: Number(x.order) || 0
-    })).filter((x) => x.word).sort((a, b) => a.order - b.order);
-  }
-
-  async function syncMaimemo() {
-    if (mmSyncing) return;
-    if (!mm.token) {
-      updateMmStatus('未配置 Token · 有效期约 7 天');
-      return;
-    }
-    mmSyncing = true;
-    updateMmStatus('同步中…');
-    let ok = false;
-    try {
-      const res = await Promise.all([
-        mmRequest('POST', '/memo/study/get_today_items', { is_finished: false, limit: 1000 }),
-        mmRequest('POST', '/memo/study/get_today_items', { is_finished: true, limit: 1000 }).catch(() => null),
-        mmRequest('POST', '/memo/study/get_study_progress', {}).catch(() => null)
-      ]);
-      mm.items = parseTodayItems(res[0]) || [];
-      const done = parseTodayItems(res[1]);
-      if (done) {
-        mm.doneNew = done.filter((x) => x.isNew);
-        mm.doneReview = done.filter((x) => !x.isNew);
-      }
-      const prog = res[2] && res[2].data && res[2].data.progress;
-      mm.progress = prog ? {
-        finished: Number(prog.finished) || 0,
-        total: Number(prog.total) || 0,
-        time: Number(prog.study_time) || 0
-      } : null;
-      const prevDate = mm.date;
-      const wasMM = isMMListId(settings.listId);
-      mm.date = todayStr();
-      mm.syncedAt = Date.now();
-      mm.failAt = 0;
-      gmSet(KEY_MM, mm);
-      if (prevDate && prevDate !== mm.date) {
-        delete progressMap[MM_LIST_ID];
-        gmSet(KEY_PROGRESS, progressMap);
-      }
-      rebuildListSelect();
-      if (wasMM) {
-        restoreQueue();
-        render();
-      }
-      ok = true;
-    } catch (err) {
-      mm.failAt = Date.now();
-      gmSet(KEY_MM, mm);
-      updateMmStatus('同步失败：' + ((err && err.message) || String(err)));
-    } finally {
-      mmSyncing = false;
-    }
-    if (ok) {
-      updateMmStatus();
-      if (isMMListId(settings.listId)) ensureDict();
-    }
-  }
-
-  function maybeAutoSync() {
-    if (!mm.token || !mm.auto) return;
-    if (mm.date === todayStr()) return;
-    if (mm.failAt && Date.now() - mm.failAt < 10 * 60 * 1000) return;
-    setTimeout(() => {
-      if (!mmSyncing) syncMaimemo();
-    }, 1500);
   }
 
   // ---------- 墨墨网页端学习协议（WebSocket + Protobuf） ----------
@@ -1008,8 +800,6 @@
   function wsSetProgress(prog) {
     if (!prog || !prog.total) return;
     wsProgress = prog;
-    mm.progress = { finished: prog.finished, total: prog.total, time: wsWord ? wsWord.study_time_ms : 0 };
-    gmSet(KEY_MM, mm);
   }
 
   function wsApplyWord(word) {
@@ -1132,7 +922,6 @@
       if (next && next.progress) wsSetProgress(next.progress);
       wsApplyWord(next);
       updateStatus('已提交：' + MM_WS_RATE[String(value)].name);
-      if (mm.token) syncMaimemo();
     } catch (err) {
       wsBusy = false;
       wsPhase = 'reveal';
@@ -1165,22 +954,16 @@
     }
   }
 
-  function wsWordPhonetic(item) {
-    if (item && item.phonetic) return item.phonetic;
+  function wsWordPhonetic() {
     if (wsWord) {
       const p = wsWord.phonetic_us || wsWord.phonetic_uk;
       if (p) return /[\[\/]/.test(p) ? p : '[' + p + ']';
-      const entry = dictLookup(wsWord.spelling);
-      if (entry && entry[0]) return entry[0];
     }
     return '';
   }
 
-  function wsWordMeaning(item) {
+  function wsWordMeaning() {
     if (wsWord && wsWord.interpretation) return wsWord.interpretation;
-    if (item && item.meaning) return item.meaning;
-    const entry = wsWord ? dictLookup(wsWord.spelling) : null;
-    if (entry && entry[1]) return entry[1];
     return (wsWord && bingCache[wsWord.spelling]) || '';
   }
 
@@ -1244,79 +1027,14 @@
   }
 
   function maybeBing(word) {
-    if ((!dictReady && !isMMWsListId(settings.listId)) || !word || bingCache[word] || bingTried[word]) return;
+    if (!isMMWsListId(settings.listId) || !word || bingCache[word] || bingTried[word]) return;
     bingTried[word] = true;
     bingLookup(word).then((res) => {
       if (!res || !res.meaning) return;
       bingCache[word] = res.meaning;
       gmSet(KEY_BING, bingCache);
-      if (isMMListId(settings.listId)) {
-        const list = currentList();
-        const cur = list.words[queue[qpos]];
-        if (cur && cur.word === word) render();
-      } else if (isMMWsListId(settings.listId)) {
-        if (wsWord && wsWord.spelling === word) render();
-      }
+      if (wsWord && wsWord.spelling === word) render();
     }).catch(() => { /* ignore */ });
-  }
-
-  async function loadDictCache() {
-    try {
-      const rec = await idbGetFrom('dict', 'cn');
-      if (rec && rec.data) {
-        const map = new Map();
-        Object.keys(rec.data).forEach((k) => map.set(k, rec.data[k]));
-        dictMap = map.size ? map : null;
-      }
-    } catch (err) { /* ignore */ }
-    if (dictMap) {
-      dictReady = true;
-      return true;
-    }
-    return false;
-  }
-
-  async function ensureDict() {
-    if (dictReady || dictLoading) return;
-    dictLoading = true;
-    updateMmStatus('正在加载词典…');
-    if (await loadDictCache()) {
-      dictLoading = false;
-      updateMmStatus();
-      if (isMMListId(settings.listId)) render();
-      return;
-    }
-    updateMmStatus('正在下载词典（约 4MB）…');
-    for (let i = 0; i < DICT_URLS.length; i += 1) {
-      try {
-        const text = await gmFetch(DICT_URLS[i], 120000);
-        const map = new Map();
-        const lines = text.split(/\r?\n/);
-        for (let j = 0; j < lines.length; j += 1) {
-          const line = lines[j];
-          if (!line || line.charCodeAt(0) === 35) continue;
-          const a = line.indexOf('|');
-          if (a <= 0) continue;
-          const b = line.indexOf('|', a + 1);
-          if (b <= a) continue;
-          map.set(line.slice(0, a).toLowerCase(), [line.slice(a + 1, b), line.slice(b + 1)]);
-        }
-        if (!map.size) throw new Error('词典为空');
-        dictMap = map;
-        dictReady = true;
-        const data = Object.fromEntries(map);
-        try { await idbSetTo('dict', 'cn', { ts: Date.now(), data }); } catch (err) { /* cache optional */ }
-        dictLoading = false;
-        updateMmStatus();
-        if (isMMListId(settings.listId)) render();
-        return;
-      } catch (err) { /* try next source */ }
-    }
-    dictMap = new Map();
-    dictReady = true;
-    dictLoading = false;
-    updateMmStatus('词典下载失败，改用 Bing 翻译');
-    if (isMMListId(settings.listId)) render();
   }
 
   function makeWord(parts) {
@@ -1417,8 +1135,6 @@
   let rootHover = false;
 
   function renderWs() {
-    const list = currentList();
-    const item = list.words.length ? list.words[0] : null;
     root.classList.remove('mw-revealed');
     markEl.textContent = '';
     if (wsState === 'connecting') {
@@ -1440,12 +1156,12 @@
         ? '墨墨 ' + wsProgress.finished + '/' + wsProgress.total : '';
       return;
     }
-    wordEl.textContent = wsWord.spelling || (item ? item.word : '');
+    wordEl.textContent = wsWord.spelling || '';
     const shown = wsPhase === 'reveal';
     if (shown) {
       root.classList.add('mw-revealed');
-      const ph = wsWordPhonetic(item);
-      const mean = wsWordMeaning(item).replace(/\s*\n\s*/g, ' / ');
+      const ph = wsWordPhonetic();
+      const mean = wsWordMeaning().replace(/\s*\n\s*/g, ' / ');
       const parts = [(ph ? ph + ' ' : '') + mean];
       if (settings.showExample) {
         const exText = wsWordExampleText();
@@ -1481,17 +1197,11 @@
       return;
     }
     const item = list.words[queue[qpos]] || list.words[0];
-    const isMM = isMMListId(settings.listId);
-    markEl.textContent = isMM && mm.marks ? (item.isNew ? '新' : '复') : '';
+    markEl.textContent = '';
     wordEl.textContent = item.word;
     meanEl.textContent = item.meaning;
-    let prog = (qpos + 1) + '/' + queue.length;
-    if (isMM && mm.progress && mm.progress.total) {
-      prog += ' · 墨墨 ' + mm.progress.finished + '/' + mm.progress.total;
-    }
-    progressEl.textContent = prog;
+    progressEl.textContent = (qpos + 1) + '/' + queue.length;
     saveProgress();
-    if (isMM && !item.meaning) maybeBing(item.word);
   }
 
   function nextWord() {
@@ -1711,7 +1421,8 @@
   root.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    openPanel();
+    if (panel && panel.style.display === 'block') closePanel();
+    else openPanel();
   });
 
   let wheelAcc = 0;
@@ -1743,7 +1454,7 @@
   let delTimer = 0;
 
   function canDeleteListId(id) {
-    if (!id || id === 'builtin' || id === MM_LIST_ID || id === MM_WS_LIST_ID) return false;
+    if (!id || id === 'builtin' || id === MM_WS_LIST_ID) return false;
     if (id.indexOf('dir:') === 0) return true;
     return customLists.some((l) => l.id === id);
   }
@@ -2091,13 +1802,9 @@
       input.checked = Boolean(settings[input.dataset.k]);
     });
     const footTip = panel.querySelector('.mp-foot span');
-    if (footTip) footTip.textContent = '右键浮层设置 · Alt+W 隐藏';
-    panel.querySelectorAll('input[data-mm]').forEach((input) => {
-      input.checked = Boolean(mm[input.dataset.mm]);
-    });
+    if (footTip) footTip.textContent = '右键浮层：开 / 关设置 · Alt+W 隐藏';
     const wsTokenInput = panel.querySelector('.mp-mm-wstoken');
     if (wsTokenInput && document.activeElement !== wsTokenInput) wsTokenInput.value = mm.wsToken;
-    updateMmStatus();
     updateWsStatus();
     rebuildListSelect();
     syncSites();
@@ -2135,29 +1842,14 @@
           '<div class="mp-status"></div>' +
         '</div></div>' +
         '<div class="mp-row"><div class="mp-label">墨墨</div><div class="mp-col">' +
-          '<input type="password" class="mp-mm-token" placeholder="粘贴墨墨 Token" autocomplete="off">' +
-          '<div class="mp-actions">' +
-            '<button class="mp-btn mp-mm-save">保存</button>' +
-            '<button class="mp-btn mp-mm-sync">立即同步</button>' +
-            '<a class="mp-btn mp-mm-open" href="' + MM_TOKEN_PAGE + '" target="_blank" rel="noopener">获取 Token</a>' +
-          '</div>' +
-          '<div class="mp-mm-status"></div>' +
-          '<div class="mp-toggles" style="margin:6px 0 0">' +
-            '<label><input type="checkbox" data-mm="pickPending">未学习</label>' +
-            '<label><input type="checkbox" data-mm="pickNew">今天新学</label>' +
-            '<label><input type="checkbox" data-mm="pickReview">复习过</label>' +
-          '</div>' +
-          '<div class="mp-toggles" style="margin:6px 0 0">' +
-            '<label><input type="checkbox" data-mm="auto">每天自动同步</label>' +
-            '<label><input type="checkbox" data-mm="marks">显示新/复标记</label>' +
-          '</div>' +
-          '<div class="mp-mm-sep">网页背词（同步回墨墨）</div>' +
-          '<input type="password" class="mp-mm-wstoken" placeholder="粘贴网页版 ws_token" autocomplete="off">' +
-          '<div class="mp-actions">' +
-            '<button class="mp-btn mp-mm-wssave">保存并连接</button>' +
+          '<div class="mp-actions" style="margin-top:0">' +
             '<button class="mp-btn mp-mm-wsfetch">读取网页 Token</button>' +
             '<button class="mp-btn mp-mm-wsstop">断开</button>' +
             '<a class="mp-btn mp-mm-wsopen" href="' + MM_WEB_PAGE + '" target="_blank" rel="noopener">打开墨墨网页版</a>' +
+          '</div>' +
+          '<input type="password" class="mp-mm-wstoken" placeholder="粘贴网页版 ws_token" autocomplete="off">' +
+          '<div class="mp-actions">' +
+            '<button class="mp-btn mp-mm-wssave">保存并连接</button>' +
           '</div>' +
           '<div class="mp-mm-status mp-mm-wsstatus"></div>' +
         '</div></div>' +
@@ -2173,8 +1865,9 @@
           '<label><input type="checkbox" data-k="invertDark">深色页面反白</label>' +
           '<label><input type="checkbox" data-k="progress">显示进度</label>' +
         '</div>' +
-        '<div class="mp-foot"><button class="mp-btn mp-reset">重置位置</button><span>右键浮层设置 · Alt+W 隐藏</span></div>' +
-      '</div>';
+        '<div class="mp-foot"><button class="mp-btn mp-reset">重置位置</button><button class="mp-btn mp-help">使用说明</button><span>右键浮层：开 / 关设置 · Alt+W 隐藏</span></div>' +
+      '</div>' +
+      '<div class="mp-help-box" style="display:none"></div>';
 
     const input = document.createElement('input');
     input.type = 'file';
@@ -2186,10 +1879,7 @@
 
     listSelect = panel.querySelector('.mp-list');
     statusEl = panel.querySelector('.mp-status');
-    mmStatusEl = panel.querySelector('.mp-mm-status');
     deleteBtn = panel.querySelector('.mp-del');
-    const mmTokenInput = panel.querySelector('.mp-mm-token');
-    mmTokenInput.value = mm.token;
     wsStatusEl = panel.querySelector('.mp-mm-wsstatus');
     const wsTokenInput = panel.querySelector('.mp-mm-wstoken');
     wsTokenInput.value = mm.wsToken;
@@ -2200,7 +1890,7 @@
       wsClose();
       wsBusy = false;
       if (!mm.wsToken && isMMWsListId(settings.listId)) {
-        settings.listId = mm.token ? MM_LIST_ID : 'builtin';
+        settings.listId = 'builtin';
         saveSettings();
         wsWord = null;
         wsPhase = 'recall';
@@ -2266,53 +1956,26 @@
       render();
     });
 
-    panel.querySelector('.mp-mm-save').addEventListener('click', () => {
-      mm.token = mmTokenInput.value.trim();
-      gmSet(KEY_MM, mm);
-      if (!mm.token && isMMListId(settings.listId)) {
-        settings.listId = 'builtin';
-        saveSettings();
-      }
-      rebuildListSelect();
-      restoreQueue();
-      render();
-      if (mm.token) {
-        updateMmStatus('已保存，正在测试…');
-        syncMaimemo();
-      } else {
-        updateMmStatus();
-      }
-    });
-
-    panel.querySelector('.mp-mm-sync').addEventListener('click', () => {
-      if (!mm.token) {
-        mm.token = mmTokenInput.value.trim();
-        gmSet(KEY_MM, mm);
-        rebuildListSelect();
-      }
-      syncMaimemo();
-    });
-
-    panel.querySelectorAll('input[data-mm]').forEach((checkbox) => {
-      checkbox.addEventListener('change', () => {
-        const key = checkbox.dataset.mm;
-        mm[key] = checkbox.checked;
-        gmSet(KEY_MM, mm);
-        if (key.indexOf('pick') === 0) {
-          rebuildListSelect();
-          if (isMMListId(settings.listId)) {
-            restoreQueue();
-            render();
-          }
-        }
-        if (key === 'marks') render();
-        if (key === 'auto') maybeAutoSync();
-      });
-    });
-
     panel.querySelector('.mp-x').addEventListener('click', () => {
-      panel.style.display = 'none';
-      apply();
+      closePanel();
+    });
+
+    const helpBox = panel.querySelector('.mp-help-box');
+    panel.querySelector('.mp-help').addEventListener('click', () => {
+      const show = helpBox.style.display === 'none';
+      helpBox.style.display = show ? 'block' : 'none';
+      helpBox.innerHTML = show
+        ? '<div class="mp-help-title">连接墨墨</div>' +
+          '<div class="mp-help-text">1. 打开墨墨网页版并登录，点「开始学习」<br>' +
+          '2. 回到本页，点「读取网页 Token」（在墨墨网页上可直接读取）<br>' +
+          '3. 也可按 F12 → Network 复制 ws_token，粘贴后点「保存并连接」<br>' +
+          '4. 词库切到「墨墨 · 网页背词」后开始同步背词</div>' +
+          '<div class="mp-help-title">按键与点击</div>' +
+          '<div class="mp-help-text">左键单击 / 空格：揭晓释义<br>' +
+          'Z 认识 · X 模糊 · C 忘记 · 太简单点按钮<br>' +
+          'Backspace / ←：回退上一个词<br>' +
+          '右键浮层：打开 / 关闭设置</div>'
+        : '';
     });
 
     panel.querySelectorAll('[data-style]').forEach((btn) => {
@@ -2377,7 +2040,6 @@
       restoreQueue();
       render();
       apply();
-      if (isMMListId(settings.listId)) ensureDict();
       if (isMMWsListId(settings.listId) && wsState !== 'ready' && !wsConnectPromise) wsStart(true);
     });
 
@@ -2408,6 +2070,12 @@
     ensurePanel();
     syncPanel();
     panel.style.display = 'block';
+    apply();
+  }
+
+  function closePanel() {
+    if (!panel) return;
+    panel.style.display = 'none';
     apply();
   }
 
@@ -2472,7 +2140,6 @@
   apply();
   place();
   loadFolderOnStart();
-  if (mm.token && isMMListId(settings.listId)) ensureDict();
   if (isMMWsListId(settings.listId)) {
     if (!mm.wsToken) {
       const cookieToken = readWebToken();
@@ -2483,5 +2150,4 @@
     }
     if (mm.wsToken) wsStart();
   }
-  maybeAutoSync();
 })();
