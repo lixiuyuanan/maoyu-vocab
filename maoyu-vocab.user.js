@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         墨鱼背单词
 // @namespace    local.maoyu.vocab
-// @version      1.4.3
+// @version      1.4.4
 // @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；墨墨待完成/新学完成/复习完成三词库，网页端背词并同步回墨墨，本地词典与 Bing 翻译兜底
 // @match        *://*/*
 // @grant        GM_getValue
@@ -219,6 +219,8 @@
     #mw-root.mw-ws .mw-sep{display:none;}
     #mw-root.mw-ws.mw-revealed .mw-mean{margin-left:.45em;}
     #mw-root.mw-ws .mw-word{font-weight:600;}
+    #mw-root.mw-ws.mw-revealed{max-width:min(640px,80vw);white-space:normal;}
+    #mw-root.mw-ws.mw-revealed .mw-mean{white-space:normal;}
     #mw-root .mw-rates{display:none;margin-left:.45em;gap:3px;vertical-align:baseline;}
     #mw-root.mw-revealed .mw-rates{display:inline-flex;}
     #mw-root .mw-rate{background:transparent;border:1px solid rgba(0,0,0,.18);border-radius:3px;
@@ -702,8 +704,31 @@
     const wf = wordBufs.length ? pbDecodeMessage(wordBufs[0]) : {};
     const interpretations = [];
     pbGetBytesList(f, 2).forEach((ib) => {
-      const text = pbGetStr(pbDecodeMessage(ib), 3);
-      if (text) interpretations.push(text);
+      const fi = pbDecodeMessage(ib);
+      const text = pbGetStr(fi, 3);
+      if (!text) return;
+      const tags = pbGetBytesList(fi, 5).map((t) => pbGetStr({ 1: [t] }, 1)).filter(Boolean);
+      interpretations.push({ text, tags });
+    });
+    const examples = [];
+    pbGetBytesList(f, 3).forEach((eb) => {
+      const ef = pbDecodeMessage(eb);
+      const en = pbGetStr(ef, 3);
+      const cn = pbGetStr(ef, 4);
+      if (en || cn) examples.push({ en, cn });
+    });
+    const notes = [];
+    pbGetBytesList(f, 4).forEach((nb) => {
+      const nf = pbDecodeMessage(nb);
+      const title = pbGetStr(nf, 3);
+      const text = pbGetStr(nf, 4);
+      if (text) notes.push({ title, text });
+    });
+    let audio = '';
+    pbGetBytesList(wf, 11).forEach((ab) => {
+      const af = pbDecodeMessage(ab);
+      const url = pbGetStr(af, 3);
+      if (url && !audio) audio = url;
     });
     let progress = null;
     const progBufs = pbGetBytesList(f, 22);
@@ -711,6 +736,7 @@
       const pf = pbDecodeMessage(progBufs[0]);
       progress = { finished: pbGetInt(pf, 1), total: pbGetInt(pf, 2) };
     }
+    const texts = interpretations.map((it) => it.text);
     return {
       id: pbGetStr(wf, 1),
       voc_id: pbGetInt(wf, 2),
@@ -719,8 +745,12 @@
       phonetic_uk: pbGetStr(wf, 5),
       hyphenation: pbGetStr(wf, 6),
       difficulty: pbGetInt(wf, 7),
-      interpretation: interpretations.join('\n'),
-      interpretations,
+      audio,
+      interpretation: texts.join('\n'),
+      interpretations: texts,
+      interpDetails: interpretations,
+      examples,
+      notes,
       study_time_ms: pbGetInt(f, 23),
       progress
     };
@@ -1152,6 +1182,18 @@
     return (wsWord && bingCache[wsWord.spelling]) || '';
   }
 
+  function wsWordExampleText() {
+    if (!wsWord || !wsWord.examples || !wsWord.examples.length) return '';
+    const ex = wsWord.examples[0];
+    return [ex.en, ex.cn].filter(Boolean).join(' ');
+  }
+
+  function wsWordNoteText() {
+    if (!wsWord || !wsWord.notes || !wsWord.notes.length) return '';
+    const n = wsWord.notes[0];
+    return (n.title ? n.title + '：' : '') + n.text;
+  }
+
   function bingLookup(word) {
     return new Promise((resolve, reject) => {
       if (typeof GM_xmlhttpRequest !== 'function') {
@@ -1402,7 +1444,12 @@
       root.classList.add('mw-revealed');
       const ph = wsWordPhonetic(item);
       const mean = wsWordMeaning(item).replace(/\s*\n\s*/g, ' / ');
-      meanEl.textContent = (ph ? ph + ' ' : '') + mean;
+      const parts = [(ph ? ph + ' ' : '') + mean];
+      const exText = wsWordExampleText();
+      if (exText) parts.push(exText);
+      const noteText = wsWordNoteText();
+      if (noteText) parts.push(noteText);
+      meanEl.textContent = parts.filter(Boolean).join(' · ');
       if (!mean) maybeBing(wsWord.spelling);
     } else {
       meanEl.textContent = '';
@@ -1475,7 +1522,10 @@
   }
 
   function shouldShow() {
-    return true;
+    if (!settings.revealNear) return true;
+    if (panel && panel.style.display === 'block') return true;
+    if (drag) return true;
+    return nearCursor;
   }
 
   function apply() {
@@ -2111,6 +2161,7 @@
           '<div class="mp-sites"></div>' +
         '</div></div>' +
         '<div class="mp-toggles">' +
+          '<label><input type="checkbox" data-k="revealNear">靠近时显示</label>' +
           '<label><input type="checkbox" data-k="invertDark">深色页面反白</label>' +
           '<label><input type="checkbox" data-k="progress">显示进度</label>' +
         '</div>' +
