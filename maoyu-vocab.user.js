@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         墨鱼背单词
 // @namespace    local.maoyu.vocab
-// @version      1.4.4
+// @version      1.4.5
 // @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；墨墨待完成/新学完成/复习完成三词库，网页端背词并同步回墨墨，本地词典与 Bing 翻译兜底
 // @match        *://*/*
 // @grant        GM_getValue
@@ -75,6 +75,8 @@
     progress: true,
     revealNear: true,
     invertDark: false,
+    showExample: true,
+    showNote: true,
     siteMode: 'all',
     sites: [],
     listId: 'builtin',
@@ -1445,10 +1447,14 @@
       const ph = wsWordPhonetic(item);
       const mean = wsWordMeaning(item).replace(/\s*\n\s*/g, ' / ');
       const parts = [(ph ? ph + ' ' : '') + mean];
-      const exText = wsWordExampleText();
-      if (exText) parts.push(exText);
-      const noteText = wsWordNoteText();
-      if (noteText) parts.push(noteText);
+      if (settings.showExample) {
+        const exText = wsWordExampleText();
+        if (exText) parts.push(exText);
+      }
+      if (settings.showNote) {
+        const noteText = wsWordNoteText();
+        if (noteText) parts.push(noteText);
+      }
       meanEl.textContent = parts.filter(Boolean).join(' · ');
       if (!mean) maybeBing(wsWord.spelling);
     } else {
@@ -2162,6 +2168,8 @@
         '</div></div>' +
         '<div class="mp-toggles">' +
           '<label><input type="checkbox" data-k="revealNear">靠近时显示</label>' +
+          '<label><input type="checkbox" data-k="showExample">显示例句</label>' +
+          '<label><input type="checkbox" data-k="showNote">显示助记</label>' +
           '<label><input type="checkbox" data-k="invertDark">深色页面反白</label>' +
           '<label><input type="checkbox" data-k="progress">显示进度</label>' +
         '</div>' +
@@ -2330,6 +2338,7 @@
         settings[checkbox.dataset.k] = checkbox.checked;
         saveSettings();
         apply();
+        if (checkbox.dataset.k === 'showExample' || checkbox.dataset.k === 'showNote') render();
       });
     });
 
