@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         墨鱼背单词
 // @namespace    local.maoyu.vocab
-// @version      1.4.1
+// @version      1.4.2
 // @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；墨墨待完成/新学完成/复习完成三词库，网页端背词并同步回墨墨，本地词典与 Bing 翻译兜底
 // @match        *://*/*
 // @grant        GM_getValue
@@ -219,6 +219,13 @@
     #mw-root.mw-ws .mw-sep{display:none;}
     #mw-root.mw-ws.mw-revealed .mw-mean{margin-left:.45em;}
     #mw-root.mw-ws .mw-word{font-weight:600;}
+    #mw-root .mw-rates{display:none;margin-left:.45em;gap:3px;vertical-align:baseline;}
+    #mw-root.mw-revealed .mw-rates{display:inline-flex;}
+    #mw-root .mw-rate{background:transparent;border:1px solid rgba(0,0,0,.18);border-radius:3px;
+      color:inherit;font:inherit;font-size:.82em;line-height:1.35;padding:0 4px;cursor:pointer;opacity:.7;}
+    #mw-root .mw-rate:hover{opacity:1;background:rgba(0,0,0,.06);}
+    #mw-root.mw-invert .mw-rate{border-color:rgba(255,255,255,.28);}
+    #mw-root.mw-invert .mw-rate:hover{background:rgba(255,255,255,.1);}
     #mw-root.mw-invert,#mw-root.mw-c.mw-invert,#mw-root.mw-e.mw-invert{color:rgba(255,255,255,.8);}
     #mw-root.mw-c.mw-invert{border-left-color:rgba(255,255,255,.25);}
 
@@ -1048,6 +1055,32 @@
       wsWellTimer = 0;
     }
     wsWellArmed = 0;
+    const btn = root.querySelector('.mw-rate[data-rate="4"]');
+    if (btn) btn.textContent = '太简单';
+  }
+
+  function wsRate(key) {
+    if (!wsWord || wsPhase !== 'reveal' || wsBusy) return;
+    if (key === '4') {
+      if (wsWellArmed) {
+        wsDisarmWell();
+        wsSubmit(MM_WS_RATE['4'].value);
+      } else {
+        wsWellArmed = 1;
+        const btn = root.querySelector('.mw-rate[data-rate="4"]');
+        if (btn) btn.textContent = '确认?';
+        updateStatus('再按一次 4 或再点一次确认「太简单」');
+        if (wsWellTimer) clearTimeout(wsWellTimer);
+        wsWellTimer = setTimeout(() => {
+          wsWellTimer = 0;
+          wsWellArmed = 0;
+          if (btn) btn.textContent = '太简单';
+        }, 2000);
+      }
+      return;
+    }
+    wsDisarmWell();
+    wsSubmit(MM_WS_RATE[key].value);
   }
 
   function wsReveal() {
@@ -1341,12 +1374,20 @@
     '<span class="mw-word"></span>' +
     '<span class="mw-sep"> · </span>' +
     '<span class="mw-mean"></span>' +
+    '<span class="mw-rates">' +
+      '<button class="mw-rate" type="button" data-rate="1" title="认识 (1)">认识</button>' +
+      '<button class="mw-rate" type="button" data-rate="2" title="模糊 (2)">模糊</button>' +
+      '<button class="mw-rate" type="button" data-rate="3" title="忘记 (3)">忘记</button>' +
+      '<button class="mw-rate" type="button" data-rate="4" title="太简单 (4，再点一次确认)">太简单</button>' +
+    '</span>' +
     '<span class="mw-progress"></span>';
 
   const markEl = root.querySelector('.mw-mark');
   const wordEl = root.querySelector('.mw-word');
   const meanEl = root.querySelector('.mw-mean');
   const progressEl = root.querySelector('.mw-progress');
+  const ratesEl = root.querySelector('.mw-rates');
+  let rootHover = false;
 
   function renderWs() {
     const list = currentList();
@@ -1386,7 +1427,6 @@
     let prog = wsProgress && wsProgress.total
       ? '墨墨 ' + wsProgress.finished + '/' + wsProgress.total
       : '';
-    if (shown) prog += (prog ? ' · ' : '') + '1 认识 2 模糊 3 忘记 4 太简单';
     progressEl.textContent = prog;
   }
 
@@ -1564,7 +1604,28 @@
     apply();
   }
 
+  root.addEventListener('pointerenter', () => { rootHover = true; });
+  root.addEventListener('pointerleave', () => { rootHover = false; });
+  document.addEventListener('mousemove', (e) => {
+    const r = root.getBoundingClientRect();
+    const inside = e.clientX >= r.left && e.clientX <= r.right &&
+      e.clientY >= r.top && e.clientY <= r.bottom + HIT_EXTRA;
+    if (inside !== rootHover) rootHover = inside;
+  }, { passive: true });
+
+  ratesEl.querySelectorAll('.mw-rate').forEach((btn) => {
+    btn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      wsRate(btn.dataset.rate);
+    });
+  });
+
   root.addEventListener('pointerdown', (e) => {
+    if (e.target && e.target.closest && e.target.closest('.mw-rate')) return;
     if (e.button !== 0) return;
     drag = {
       x: e.clientX,
@@ -2333,6 +2394,7 @@
 
   window.addEventListener('keydown', (e) => {
     if (!isMMWsListId(settings.listId)) return;
+    if (!rootHover) return;
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     const tag = e.target && e.target.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
@@ -2346,23 +2408,7 @@
     if (e.key >= '1' && e.key <= '4') {
       e.preventDefault();
       e.stopPropagation();
-      if (e.key === '4') {
-        if (wsWellArmed) {
-          wsDisarmWell();
-          wsSubmit(MM_WS_RATE['4'].value);
-        } else {
-          wsWellArmed = 1;
-          updateStatus('再按一次 4 确认「太简单」');
-          if (wsWellTimer) clearTimeout(wsWellTimer);
-          wsWellTimer = setTimeout(() => {
-            wsWellTimer = 0;
-            wsWellArmed = 0;
-          }, 2000);
-        }
-        return;
-      }
-      wsDisarmWell();
-      wsSubmit(MM_WS_RATE[e.key].value);
+      wsRate(e.key);
       return;
     }
     if (e.key === 'Backspace' || e.key === 'ArrowLeft') {
