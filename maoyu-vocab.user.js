@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         墨鱼背单词
 // @namespace    local.maoyu.vocab
-// @version      1.3.1
-// @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；墨墨待完成/新学完成/复习完成三词库，本地词典与 Bing 翻译兜底
+// @version      1.4.0
+// @description  透明底黑字单词浮层，点击/滚轮翻词，多词表分别记忆进度；墨墨待完成/新学完成/复习完成三词库，网页端背词并同步回墨墨，本地词典与 Bing 翻译兜底
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -37,7 +37,17 @@
 
   const MM_BASE = 'https://open.maimemo.com/open/api/v1';
   const MM_LIST_ID = 'maimemo:today';
+  const MM_WS_LIST_ID = 'maimemo:ws';
   const MM_TOKEN_PAGE = 'https://open.maimemo.com/open/api/v1/tokens/openapi';
+  const MM_WEB_PAGE = 'https://www.maimemo.com/';
+  const MM_WS_URL = 'wss://tc-apis.maimemo.com/study/ws/webstudy';
+  const MM_WS_EV = { READY: 1, PING: 2, INIT: 1001, GET_WORD: 1002, SUBMIT: 1003 };
+  const MM_WS_RATE = {
+    '1': { value: 1, name: '认识', label: '1 认识' },
+    '2': { value: 2, name: '模糊', label: '2 模糊' },
+    '3': { value: 3, name: '忘记', label: '3 忘记' },
+    '4': { value: 4, name: '太简单', label: '4 太简单' }
+  };
 
   const HIT_EXTRA = 16;
   const REMOTE_LIST = {
@@ -137,10 +147,11 @@
   let mm = gmGet(KEY_MM, null);
   if (!mm || typeof mm !== 'object') mm = {};
   mm = Object.assign({
-    token: '', auto: true, marks: true, date: '', syncedAt: 0, progress: null,
+    token: '', wsToken: '', auto: true, marks: true, date: '', syncedAt: 0, progress: null,
     items: [], doneNew: [], doneReview: [],
     pickPending: true, pickNew: true, pickReview: true
   }, mm);
+  mm.wsToken = typeof mm.wsToken === 'string' ? mm.wsToken : '';
   mm.items = Array.isArray(mm.items) ? mm.items : [];
   mm.doneNew = Array.isArray(mm.doneNew) ? mm.doneNew : [];
   mm.doneReview = Array.isArray(mm.doneReview) ? mm.doneReview : [];
@@ -152,6 +163,24 @@
   let dictLoading = false;
   let dictReady = false;
   let mmStatusEl = null;
+  let wsStatusEl = null;
+  let ws = null;
+  let wsState = 'idle';
+  let wsLastError = '';
+  let wsPending = {};
+  let wsSeq = 0;
+  let wsWord = null;
+  let wsPhase = 'recall';
+  let wsProgress = null;
+  let wsRecvAt = 0;
+  let wsRecallMs = 0;
+  let wsJudgeStart = 0;
+  let wsBusy = false;
+  let wsConnectPromise = null;
+  let wsRetryTimer = 0;
+  let wsRetryCount = 0;
+  let wsWellArmed = 0;
+  let wsWellTimer = 0;
   let customLists = gmGet(KEY_LISTS, []);
   let dirCache = gmGet(KEY_CACHE, null);
   let dirNeedsAuth = false;
@@ -187,6 +216,9 @@
     #mw-root.mw-b .mw-progress{display:block;margin-left:0;font-size:.8em;margin-top:2px;}
     #mw-root.mw-c{border-left:1px solid rgba(0,0,0,.2);padding-left:6px;font-size:.95em;color:rgba(0,0,0,.55);}
     #mw-root.mw-e{font-size:.95em;color:rgba(0,0,0,.5);}
+    #mw-root.mw-ws .mw-sep{display:none;}
+    #mw-root.mw-ws.mw-revealed .mw-mean{margin-left:.45em;}
+    #mw-root.mw-ws .mw-word{font-weight:600;}
     #mw-root.mw-invert,#mw-root.mw-c.mw-invert,#mw-root.mw-e.mw-invert{color:rgba(255,255,255,.8);}
     #mw-root.mw-c.mw-invert{border-left-color:rgba(255,255,255,.25);}
 
@@ -211,6 +243,9 @@
     #mw-panel .mp-mm-token{width:100%;font-size:11px;padding:3px 6px;border:1px solid #ddd;border-radius:4px;
       font-family:inherit;color:#333;background:#fff;}
     #mw-panel .mp-mm-status{font-size:10.5px;color:#999;margin-top:6px;line-height:1.5;word-break:break-all;}
+    #mw-panel .mp-mm-sep{font-size:10.5px;color:#888;margin:8px 0 5px;padding-top:7px;border-top:1px solid #f0f0f0;}
+    #mw-panel .mp-mm-wstoken{width:100%;font-size:11px;padding:3px 6px;border:1px solid #ddd;border-radius:4px;
+      font-family:inherit;color:#333;background:#fff;}
     #mw-panel .mp-col{flex:1;min-width:0;}
     #mw-panel select{width:100%;font-size:11px;padding:3px 4px;border:1px solid #ddd;border-radius:4px;
       background:#fff;color:#333;font-family:inherit;}
@@ -264,6 +299,9 @@
     }
     if (mm.token) {
       map[MM_LIST_ID] = maimemoListOf(MM_LIST_ID, '墨墨 · 今日', mmSelectedItems());
+    }
+    if (mm.wsToken) {
+      map[MM_WS_LIST_ID] = maimemoListOf(MM_WS_LIST_ID, '墨墨 · 网页背词', []);
     }
     return map;
   }
@@ -371,6 +409,10 @@
 
   function isMMListId(id) {
     return id === MM_LIST_ID;
+  }
+
+  function isMMWsListId(id) {
+    return id === MM_WS_LIST_ID;
   }
 
   function mmStatusText() {
@@ -509,6 +551,570 @@
     }, 1500);
   }
 
+  // ---------- 墨墨网页端学习协议（WebSocket + Protobuf） ----------
+  // 协议逆向参考 U2yyy/MoFish (MIT)：maimemo.proto / momo_ws.py。
+  // 信封 WebsocketProtocolMessage：1 id, 2 reply_id, 3 event, 4 data(bytes), 5 success, 6 errors。
+  // 网关要求空 body 也显式写 field 4（22 00）；连上后等 SYSTEM_READY 才能发业务帧。
+
+  function pbVarint(n) {
+    const bytes = [];
+    let v = n >>> 0;
+    while (v > 0x7f) {
+      bytes.push((v & 0x7f) | 0x80);
+      v >>>= 7;
+    }
+    bytes.push(v);
+    return bytes;
+  }
+
+  function pbTag(field, wire) {
+    return pbVarint((field << 3) | wire);
+  }
+
+  function pbUtf8(str) {
+    return Array.from(new TextEncoder().encode(str));
+  }
+
+  function pbString(field, str) {
+    const data = pbUtf8(str);
+    return pbTag(field, 2).concat(pbVarint(data.length), data);
+  }
+
+  function pbBytes(field, data) {
+    const arr = data ? Array.from(data) : [];
+    return pbTag(field, 2).concat(pbVarint(arr.length), arr);
+  }
+
+  function pbInt(field, v) {
+    return pbTag(field, 0).concat(pbVarint(v >>> 0));
+  }
+
+  function pbBool(field, v) {
+    return pbTag(field, 0).concat([v ? 1 : 0]);
+  }
+
+  function pbDecodeVarint(buf, pos) {
+    let result = 0;
+    let shift = 0;
+    while (pos < buf.length) {
+      const b = buf[pos];
+      pos += 1;
+      result += (b & 0x7f) * Math.pow(2, shift);
+      if (!(b & 0x80)) return [result, pos];
+      shift += 7;
+    }
+    return [result, pos];
+  }
+
+  function pbDecodeMessage(buf) {
+    const out = {};
+    let pos = 0;
+    while (pos < buf.length) {
+      const tag = pbDecodeVarint(buf, pos);
+      const t = tag[0];
+      pos = tag[1];
+      if (!t) break;
+      const field = Math.floor(t / 8);
+      const wire = t & 7;
+      let val;
+      if (wire === 0) {
+        const r = pbDecodeVarint(buf, pos);
+        val = r[0];
+        pos = r[1];
+      } else if (wire === 2) {
+        const len = pbDecodeVarint(buf, pos);
+        pos = len[1];
+        val = buf.slice(pos, pos + len[0]);
+        pos += len[0];
+      } else if (wire === 1) {
+        val = buf.slice(pos, pos + 8);
+        pos += 8;
+      } else if (wire === 5) {
+        val = buf.slice(pos, pos + 4);
+        pos += 4;
+      } else {
+        break;
+      }
+      if (!out[field]) out[field] = [];
+      out[field].push(val);
+    }
+    return out;
+  }
+
+  function pbGetStr(fields, num) {
+    const v = fields[num];
+    if (!v || !v.length) return '';
+    if (typeof v[0] === 'string') return v[0];
+    return new TextDecoder('utf-8').decode(v[0]);
+  }
+
+  function pbGetInt(fields, num, fallback) {
+    const v = fields[num];
+    return v && v.length && typeof v[0] === 'number' ? v[0] : (fallback || 0);
+  }
+
+  function pbGetBytesList(fields, num) {
+    const v = fields[num];
+    return Array.isArray(v) ? v.filter((x) => typeof x !== 'string') : [];
+  }
+
+  function pbEncodeEnvelope(id, event, data) {
+    return new Uint8Array(
+      pbString(1, id)
+        .concat(pbInt(3, event))
+        .concat(pbBytes(4, data || []))
+        .concat(pbBool(5, true))
+    );
+  }
+
+  function pbParseEnvelope(buf) {
+    const f = pbDecodeMessage(buf);
+    const errors = pbGetBytesList(f, 6).map((eb) => {
+      const ef = pbDecodeMessage(eb);
+      const err = {};
+      Object.keys(ef).forEach((k) => {
+        const v = ef[k][0];
+        err[k] = typeof v === 'string' ? v : (typeof v === 'number' ? v : new TextDecoder('utf-8').decode(v));
+      });
+      return err;
+    });
+    const dataList = pbGetBytesList(f, 4);
+    return {
+      id: pbGetStr(f, 1),
+      reply_id: pbGetStr(f, 2),
+      event: pbGetInt(f, 3),
+      data: dataList.length ? dataList[0] : new Uint8Array(0),
+      success: Boolean(pbGetInt(f, 5, 0)),
+      errors
+    };
+  }
+
+  function pbParseGetWordResponse(buf) {
+    const f = pbDecodeMessage(buf);
+    const wordBufs = pbGetBytesList(f, 1);
+    const wf = wordBufs.length ? pbDecodeMessage(wordBufs[0]) : {};
+    const interpretations = [];
+    pbGetBytesList(f, 2).forEach((ib) => {
+      const text = pbGetStr(pbDecodeMessage(ib), 3);
+      if (text) interpretations.push(text);
+    });
+    let progress = null;
+    const progBufs = pbGetBytesList(f, 22);
+    if (progBufs.length) {
+      const pf = pbDecodeMessage(progBufs[0]);
+      progress = { finished: pbGetInt(pf, 1), total: pbGetInt(pf, 2) };
+    }
+    return {
+      id: pbGetStr(wf, 1),
+      voc_id: pbGetInt(wf, 2),
+      spelling: pbGetStr(wf, 3),
+      phonetic_us: pbGetStr(wf, 4),
+      phonetic_uk: pbGetStr(wf, 5),
+      hyphenation: pbGetStr(wf, 6),
+      difficulty: pbGetInt(wf, 7),
+      interpretation: interpretations.join('\n'),
+      interpretations,
+      study_time_ms: pbGetInt(f, 23),
+      progress
+    };
+  }
+
+  function pbEncodeGetWord(back) {
+    return back ? new Uint8Array(pbBool(1, true)) : new Uint8Array(0);
+  }
+
+  function pbEncodeSubmit(wordId, responseValue, recallMs, studyMs) {
+    return new Uint8Array(
+      pbString(1, wordId)
+        .concat(pbInt(2, responseValue))
+        .concat(pbInt(4, recallMs))
+        .concat(pbInt(5, studyMs))
+    );
+  }
+
+  function pbParseSubmitResponse(buf) {
+    const body = pbDecodeMessage(buf);
+    const nextBufs = pbGetBytesList(body, 1);
+    return nextBufs.length ? pbParseGetWordResponse(nextBufs[0]) : null;
+  }
+
+  function pbReplyPing(pingId) {
+    return new Uint8Array(
+      pbString(1, '')
+        .concat(pbString(2, pingId))
+        .concat(pbInt(3, MM_WS_EV.PING))
+        .concat(pbBytes(4, []))
+        .concat(pbBool(5, true))
+    );
+  }
+
+  function wsStatusText() {
+    if (!mm.wsToken) return '未配置网页 Token · 从墨墨网页版「开始学习」抓取';
+    if (wsState === 'connecting') return '连接中…';
+    if (wsState === 'ready') {
+      if (wsPhase === 'done') return '今日队列已学完';
+      const p = wsProgress && wsProgress.total
+        ? '墨墨 ' + wsProgress.finished + '/' + wsProgress.total + ' · '
+        : '';
+      return p + (wsWord ? '网页端背词中' : '已连接');
+    }
+    if (wsState === 'error' && wsLastError) return '连接失败：' + wsLastError;
+    return '未连接';
+  }
+
+  function updateWsStatus(text) {
+    if (wsStatusEl) wsStatusEl.textContent = text || wsStatusText();
+  }
+
+  function wsFailAll(message) {
+    const pend = wsPending;
+    wsPending = {};
+    Object.keys(pend).forEach((id) => {
+      clearTimeout(pend[id].timer);
+      try { pend[id].reject(new Error(message)); } catch (err) { /* ignore */ }
+    });
+  }
+
+  function wsClose(code, reason) {
+    if (wsRetryTimer) {
+      clearTimeout(wsRetryTimer);
+      wsRetryTimer = 0;
+    }
+    const sock = ws;
+    ws = null;
+    if (sock) {
+      try { sock.close(); } catch (err) { /* ignore */ }
+    }
+    wsFailAll('连接已关闭');
+    if (wsState !== 'error') wsState = 'idle';
+    if (code !== undefined) {
+      wsLastError = code === 1000 || code === 1001
+        ? '服务端关闭了连接（空闲超时）'
+        : '服务端关闭了连接（code=' + code + (reason ? ', ' + reason : '') + '）';
+    }
+    updateWsStatus();
+  }
+
+  function wsHandleEnvelope(env) {
+    if (env.event === MM_WS_EV.PING) {
+      if (ws && ws.readyState === 1) {
+        try { ws.send(pbReplyPing(env.id)); } catch (err) { /* ignore */ }
+      }
+      return;
+    }
+    if (env.event === MM_WS_EV.READY) {
+      if (ws && ws.onready) {
+        const cb = ws.onready;
+        ws.onready = null;
+        cb();
+      }
+      return;
+    }
+    if (env.reply_id && wsPending[env.reply_id]) {
+      const p = wsPending[env.reply_id];
+      delete wsPending[env.reply_id];
+      clearTimeout(p.timer);
+      p.resolve(env);
+    }
+  }
+
+  function wsRequest(event, data, timeout) {
+    return new Promise((resolve, reject) => {
+      if (!ws || ws.readyState !== 1) {
+        reject(new Error('连接已断开'));
+        return;
+      }
+      wsSeq += 1;
+      const id = 'req-' + wsSeq;
+      const timer = setTimeout(() => {
+        if (wsPending[id]) {
+          delete wsPending[id];
+          reject(new Error('请求超时'));
+        }
+      }, timeout || 10000);
+      wsPending[id] = { resolve, reject, timer };
+      try {
+        ws.send(pbEncodeEnvelope(id, event, data));
+      } catch (err) {
+        clearTimeout(timer);
+        delete wsPending[id];
+        reject(err);
+      }
+    });
+  }
+
+  function wsErrorText(env) {
+    const errs = env && env.errors;
+    if (errs && errs.length) {
+      const e = errs[0];
+      const code = e.code || e.kind || '';
+      const msg = e.message || e.detail || '';
+      return (code ? code + ' ' : '') + msg;
+    }
+    return '';
+  }
+
+  function wsConnect() {
+    if (ws && ws.readyState === 1 && wsState === 'ready') return Promise.resolve(true);
+    if (wsConnectPromise) return wsConnectPromise;
+    if (!mm.wsToken) {
+      wsLastError = '未配置网页 Token';
+      wsState = 'error';
+      updateWsStatus();
+      return Promise.resolve(false);
+    }
+    wsState = 'connecting';
+    wsLastError = '';
+    updateWsStatus();
+    wsConnectPromise = new Promise((resolve) => {
+      let sock = null;
+      let settled = false;
+      let readyTimer = 0;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(readyTimer);
+        wsConnectPromise = null;
+        if (ok) {
+          wsState = 'ready';
+          wsRetryCount = 0;
+          wsLastError = '';
+        } else {
+          wsState = 'error';
+        }
+        updateWsStatus();
+        resolve(ok);
+      };
+      try {
+        sock = new WebSocket(MM_WS_URL + '?token=' + encodeURIComponent(mm.wsToken));
+      } catch (err) {
+        wsLastError = '无法建立连接：' + ((err && err.message) || String(err));
+        finish(false);
+        return;
+      }
+      sock.binaryType = 'arraybuffer';
+      ws = sock;
+      wsPending = {};
+      wsWord = null;
+      wsPhase = 'recall';
+      wsProgress = null;
+      wsRetryCount = 0;
+      readyTimer = setTimeout(() => {
+        wsLastError = '等待 SYSTEM_READY 超时';
+        if (ws === sock) {
+          ws = null;
+          try { sock.close(); } catch (err) { /* ignore */ }
+        }
+        finish(false);
+      }, 12000);
+      sock.onopen = () => { /* 等服务端推 SYSTEM_READY */ };
+      sock.onmessage = (ev) => {
+        if (ws !== sock) return;
+        if (typeof ev.data === 'string') return;
+        try {
+          const env = pbParseEnvelope(new Uint8Array(ev.data));
+          wsHandleEnvelope(env);
+        } catch (err) { /* ignore bad frame */ }
+      };
+      sock.onerror = () => {
+        if (ws !== sock) return;
+        wsLastError = '网络错误';
+      };
+      sock.onclose = (ev) => {
+        if (ws !== sock) return;
+        ws = null;
+        wsFailAll('连接已断开');
+        if (!settled) {
+          wsLastError = ev.code === 3401
+            ? 'Token 无效或已过期，请重新获取网页 Token'
+            : '连接被关闭（code=' + ev.code + (ev.reason ? ', ' + ev.reason : '') + '）';
+          wsState = 'error';
+          finish(false);
+          return;
+        }
+        if (wsState === 'ready') {
+          wsLastError = ev.code === 1000 || ev.code === 1001
+            ? '服务端关闭了连接（空闲超时）'
+            : '连接断开（code=' + ev.code + (ev.reason ? ', ' + ev.reason : '') + '）';
+          wsState = 'idle';
+          updateWsStatus();
+          if (isMMWsListId(settings.listId)) {
+            if (wsRetryCount < 3) {
+              wsRetryCount += 1;
+              wsRetryTimer = setTimeout(() => {
+                wsRetryTimer = 0;
+                if (isMMWsListId(settings.listId) && wsState !== 'ready') wsStart(true);
+              }, 1500 * wsRetryCount);
+            } else {
+              updateStatus('连接断开：' + wsLastError);
+            }
+          }
+        }
+      };
+      sock.onready = () => { finish(true); };
+    });
+    return wsConnectPromise;
+  }
+
+  function wsSetProgress(prog) {
+    if (!prog || !prog.total) return;
+    wsProgress = prog;
+    mm.progress = { finished: prog.finished, total: prog.total, time: wsWord ? wsWord.study_time_ms : 0 };
+    gmSet(KEY_MM, mm);
+  }
+
+  function wsApplyWord(word) {
+    wsBusy = false;
+    if (!word || !word.id) {
+      wsWord = null;
+      wsPhase = 'done';
+      if (wsProgress && wsProgress.total && wsProgress.finished >= wsProgress.total) {
+        updateStatus('今日队列已学完');
+      }
+      updateWsStatus();
+      render();
+      return;
+    }
+    wsWord = word;
+    wsPhase = 'recall';
+    wsBusy = false;
+    wsRecvAt = Date.now();
+    wsRecallMs = 0;
+    wsJudgeStart = 0;
+    wsDisarmWell();
+    if (word.progress) wsSetProgress(word.progress);
+    updateWsStatus();
+    render();
+  }
+
+  async function wsInitStudy() {
+    const env = await wsRequest(MM_WS_EV.INIT, new Uint8Array(0), 15000);
+    if (!env.success) throw new Error('初始化失败：' + (wsErrorText(env) || '未知错误'));
+    const wen = await wsRequest(MM_WS_EV.GET_WORD, pbEncodeGetWord(false), 10000);
+    if (!wen.success) throw new Error('取词失败：' + (wsErrorText(wen) || '未知错误'));
+    wsApplyWord(pbParseGetWordResponse(wen.data));
+  }
+
+  async function wsStart(forceReconnect) {
+    if (!mm.wsToken) {
+      updateWsStatus();
+      updateStatus('先粘贴网页 Token 并保存');
+      return;
+    }
+    if (!forceReconnect && wsState === 'ready' && ws && ws.readyState === 1) return;
+    if (wsBusy) return;
+    wsBusy = true;
+    wsState = 'connecting';
+    updateWsStatus();
+    wsClose();
+    try {
+      const ok = await wsConnect();
+      if (!ok) throw new Error(wsLastError || '连接失败');
+      await wsInitStudy();
+      updateStatus('网页端已连接');
+    } catch (err) {
+      wsLastError = (err && err.message) || String(err);
+      wsState = 'error';
+      wsBusy = false;
+      updateWsStatus();
+      updateStatus('连接失败：' + wsLastError);
+    }
+  }
+
+  function wsDisarmWell() {
+    if (wsWellTimer) {
+      clearTimeout(wsWellTimer);
+      wsWellTimer = 0;
+    }
+    wsWellArmed = 0;
+  }
+
+  function wsReveal() {
+    if (wsPhase !== 'recall' || !wsWord) return;
+    wsRecallMs = Date.now() - wsRecvAt;
+    wsPhase = 'reveal';
+    wsJudgeStart = Date.now();
+    updateWsStatus();
+    render();
+  }
+
+  async function wsSubmit(value) {
+    if (wsPhase !== 'reveal' || !wsWord || wsBusy) return;
+    wsBusy = true;
+    wsDisarmWell();
+    let recallMs = Math.max(wsRecallMs, 300);
+    let studyMs = Math.max(Date.now() - wsJudgeStart, 300);
+    const elapsed = Date.now() - wsRecvAt;
+    const budget = elapsed - 100;
+    if (recallMs + studyMs > budget) {
+      const ratio = Math.max(0, budget) / (recallMs + studyMs);
+      recallMs = Math.max(300, Math.floor(recallMs * ratio));
+      studyMs = Math.max(300, Math.floor(studyMs * ratio));
+      if (recallMs + studyMs > budget) {
+        await new Promise((resolve) => setTimeout(resolve, recallMs + studyMs - budget));
+      }
+    }
+    const cur = wsWord;
+    updateWsStatus('提交中…');
+    try {
+      const env = await wsRequest(MM_WS_EV.SUBMIT, pbEncodeSubmit(cur.id, value, recallMs, studyMs), 10000);
+      if (!env.success) throw new Error(wsErrorText(env) || '服务端拒绝');
+      const next = pbParseSubmitResponse(env.data);
+      if (next && next.progress) wsSetProgress(next.progress);
+      wsApplyWord(next);
+      updateStatus('已提交：' + MM_WS_RATE[String(value)].name);
+      if (mm.token) syncMaimemo();
+    } catch (err) {
+      wsBusy = false;
+      wsPhase = 'reveal';
+      wsLastError = '提交失败：' + ((err && err.message) || String(err));
+      updateWsStatus();
+      updateStatus(wsLastError);
+      render();
+    }
+  }
+
+  async function wsPrev() {
+    if (!ws || wsState !== 'ready' || !wsWord || wsBusy) return;
+    if (wsPhase === 'recall') {
+      updateStatus('先看答案再回退');
+      return;
+    }
+    wsBusy = true;
+    wsDisarmWell();
+    try {
+      const env = await wsRequest(MM_WS_EV.GET_WORD, pbEncodeGetWord(true), 10000);
+      if (!env.success) throw new Error(wsErrorText(env) || '没有可回退的词');
+      const word = pbParseGetWordResponse(env.data);
+      if (!word || !word.id) throw new Error('没有可回退的词');
+      wsBusy = false;
+      wsApplyWord(word);
+      updateStatus('已回退到上一个词');
+    } catch (err) {
+      wsBusy = false;
+      updateStatus('回退失败：' + ((err && err.message) || String(err)));
+    }
+  }
+
+  function wsWordPhonetic(item) {
+    if (item && item.phonetic) return item.phonetic;
+    if (wsWord) {
+      const p = wsWord.phonetic_us || wsWord.phonetic_uk;
+      if (p) return /[\[\/]/.test(p) ? p : '[' + p + ']';
+      const entry = dictLookup(wsWord.spelling);
+      if (entry && entry[0]) return entry[0];
+    }
+    return '';
+  }
+
+  function wsWordMeaning(item) {
+    if (wsWord && wsWord.interpretation) return wsWord.interpretation;
+    if (item && item.meaning) return item.meaning;
+    const entry = wsWord ? dictLookup(wsWord.spelling) : null;
+    if (entry && entry[1]) return entry[1];
+    return (wsWord && bingCache[wsWord.spelling]) || '';
+  }
+
   function bingLookup(word) {
     return new Promise((resolve, reject) => {
       if (typeof GM_xmlhttpRequest !== 'function') {
@@ -557,7 +1163,7 @@
   }
 
   function maybeBing(word) {
-    if (!dictReady || !word || bingCache[word] || bingTried[word]) return;
+    if ((!dictReady && !isMMWsListId(settings.listId)) || !word || bingCache[word] || bingTried[word]) return;
     bingTried[word] = true;
     bingLookup(word).then((res) => {
       if (!res || !res.meaning) return;
@@ -567,6 +1173,8 @@
         const list = currentList();
         const cur = list.words[queue[qpos]];
         if (cur && cur.word === word) render();
+      } else if (isMMWsListId(settings.listId)) {
+        if (wsWord && wsWord.spelling === word) render();
       }
     }).catch(() => { /* ignore */ });
   }
@@ -719,7 +1327,53 @@
   const meanEl = root.querySelector('.mw-mean');
   const progressEl = root.querySelector('.mw-progress');
 
+  function renderWs() {
+    const list = currentList();
+    const item = list.words.length ? list.words[0] : null;
+    root.classList.remove('mw-revealed');
+    markEl.textContent = '';
+    if (wsState === 'connecting') {
+      wordEl.textContent = '连接中…';
+      meanEl.textContent = '';
+      progressEl.textContent = '';
+      return;
+    }
+    if (wsState === 'error') {
+      wordEl.textContent = '连接失败';
+      meanEl.textContent = wsLastError || '';
+      progressEl.textContent = '';
+      return;
+    }
+    if (!wsWord) {
+      wordEl.textContent = wsPhase === 'done' ? '今日队列已学完' : '未连接';
+      meanEl.textContent = '';
+      progressEl.textContent = wsProgress && wsProgress.total
+        ? '墨墨 ' + wsProgress.finished + '/' + wsProgress.total : '';
+      return;
+    }
+    wordEl.textContent = wsWord.spelling || (item ? item.word : '');
+    const shown = wsPhase === 'reveal';
+    if (shown) {
+      root.classList.add('mw-revealed');
+      const ph = wsWordPhonetic(item);
+      const mean = wsWordMeaning(item).replace(/\s*\n\s*/g, ' / ');
+      meanEl.textContent = (ph ? ph + ' ' : '') + mean;
+      if (!mean) maybeBing(wsWord.spelling);
+    } else {
+      meanEl.textContent = '';
+    }
+    let prog = wsProgress && wsProgress.total
+      ? '墨墨 ' + wsProgress.finished + '/' + wsProgress.total
+      : '';
+    if (shown) prog += (prog ? ' · ' : '') + '1 认识 2 模糊 3 忘记 4 太简单';
+    progressEl.textContent = prog;
+  }
+
   function render() {
+    if (isMMWsListId(settings.listId)) {
+      renderWs();
+      return;
+    }
     ensureQueue();
     const list = currentList();
     if (!list.words.length) {
@@ -744,6 +1398,10 @@
   }
 
   function nextWord() {
+    if (isMMWsListId(settings.listId)) {
+      if (wsPhase === 'recall') wsReveal();
+      return;
+    }
     const list = currentList();
     if (!list.words.length) return;
     ensureQueue();
@@ -753,6 +1411,10 @@
   }
 
   function prevWord() {
+    if (isMMWsListId(settings.listId)) {
+      wsPrev();
+      return;
+    }
     const list = currentList();
     if (!list.words.length) return;
     ensureQueue();
@@ -769,6 +1431,7 @@
   }
 
   function shouldShow() {
+    if (isMMWsListId(settings.listId)) return true;
     if (!settings.revealNear) return true;
     if (panel && panel.style.display === 'block') return true;
     if (drag) return true;
@@ -777,6 +1440,8 @@
 
   function apply() {
     root.className = 'mw-' + settings.style +
+      (isMMWsListId(settings.listId) ? ' mw-ws' : '') +
+      (isMMWsListId(settings.listId) && wsPhase === 'reveal' ? ' mw-revealed' : '') +
       (hidden ? ' mw-hidden' : '') +
       (settings.invertDark && isDarkPage() ? ' mw-invert' : '') +
       (siteAllowed() ? '' : ' mw-site-off') +
@@ -913,6 +1578,8 @@
         posSaveTimer = 0;
       }
       persistPos();
+    } else if (isMMWsListId(settings.listId)) {
+      if (wsPhase === 'recall') wsReveal();
     } else {
       nextWord();
     }
@@ -959,7 +1626,7 @@
   let delTimer = 0;
 
   function canDeleteListId(id) {
-    if (!id || id === 'builtin' || id === MM_LIST_ID) return false;
+    if (!id || id === 'builtin' || id === MM_LIST_ID || id === MM_WS_LIST_ID) return false;
     if (id.indexOf('dir:') === 0) return true;
     return customLists.some((l) => l.id === id);
   }
@@ -1309,7 +1976,10 @@
     panel.querySelectorAll('input[data-mm]').forEach((input) => {
       input.checked = Boolean(mm[input.dataset.mm]);
     });
+    const wsTokenInput = panel.querySelector('.mp-mm-wstoken');
+    if (wsTokenInput && document.activeElement !== wsTokenInput) wsTokenInput.value = mm.wsToken;
     updateMmStatus();
+    updateWsStatus();
     rebuildListSelect();
     syncSites();
     updateStatus();
@@ -1319,6 +1989,7 @@
     if (panel) return;
     panel = document.createElement('div');
     panel.id = 'mw-panel';
+    panel.style.display = 'none';
     panel.innerHTML =
       '<div class="mp-head"><span>墨鱼背单词</span><button class="mp-x" title="关闭">×</button></div>' +
       '<div class="mp-body">' +
@@ -1361,6 +2032,14 @@
             '<label><input type="checkbox" data-mm="auto">每天自动同步</label>' +
             '<label><input type="checkbox" data-mm="marks">显示新/复标记</label>' +
           '</div>' +
+          '<div class="mp-mm-sep">网页背词（同步回墨墨）</div>' +
+          '<input type="password" class="mp-mm-wstoken" placeholder="粘贴网页版 ws_token" autocomplete="off">' +
+          '<div class="mp-actions">' +
+            '<button class="mp-btn mp-mm-wssave">保存并连接</button>' +
+            '<button class="mp-btn mp-mm-wsstop">断开</button>' +
+            '<a class="mp-btn mp-mm-wsopen" href="' + MM_WEB_PAGE + '" target="_blank" rel="noopener">打开墨墨网页版</a>' +
+          '</div>' +
+          '<div class="mp-mm-status mp-mm-wsstatus"></div>' +
         '</div></div>' +
         '<div class="mp-row"><div class="mp-label">网站</div><div class="mp-col">' +
           '<label class="mp-check"><input type="checkbox" class="mp-listonly"> 仅在指定网站显示</label>' +
@@ -1389,6 +2068,54 @@
     deleteBtn = panel.querySelector('.mp-del');
     const mmTokenInput = panel.querySelector('.mp-mm-token');
     mmTokenInput.value = mm.token;
+    wsStatusEl = panel.querySelector('.mp-mm-wsstatus');
+    const wsTokenInput = panel.querySelector('.mp-mm-wstoken');
+    wsTokenInput.value = mm.wsToken;
+
+    panel.querySelector('.mp-mm-wssave').addEventListener('click', () => {
+      mm.wsToken = wsTokenInput.value.trim();
+      gmSet(KEY_MM, mm);
+      wsClose();
+      wsBusy = false;
+      if (!mm.wsToken && isMMWsListId(settings.listId)) {
+        settings.listId = mm.token ? MM_LIST_ID : 'builtin';
+        saveSettings();
+        wsWord = null;
+        wsPhase = 'recall';
+        wsState = 'idle';
+      }
+      if (mm.wsToken) {
+        settings.listId = MM_WS_LIST_ID;
+        saveSettings();
+        wsWord = null;
+        wsPhase = 'recall';
+        wsState = 'idle';
+        wsLastError = '';
+      }
+      rebuildListSelect();
+      restoreQueue();
+      render();
+      apply();
+      if (mm.wsToken) {
+        updateWsStatus('连接中…');
+        wsStart(true).then(() => {
+          if (wsState === 'ready') updateStatus('网页端已连接');
+        });
+      } else {
+        updateWsStatus();
+      }
+    });
+
+    panel.querySelector('.mp-mm-wsstop').addEventListener('click', () => {
+      wsClose();
+      wsBusy = false;
+      wsWord = null;
+      wsPhase = 'recall';
+      wsState = 'idle';
+      wsLastError = '';
+      updateWsStatus();
+      render();
+    });
 
     panel.querySelector('.mp-mm-save').addEventListener('click', () => {
       mm.token = mmTokenInput.value.trim();
@@ -1484,13 +2211,24 @@
     });
 
     listSelect.addEventListener('change', () => {
+      const wasWs = isMMWsListId(settings.listId);
       settings.listId = listSelect.value;
       saveSettings();
       resetDeleteArm();
       updateDeleteState();
+      if (wasWs && !isMMWsListId(settings.listId)) {
+        wsClose();
+        wsWord = null;
+        wsPhase = 'recall';
+        wsState = 'idle';
+        wsLastError = '';
+        updateWsStatus();
+      }
       restoreQueue();
       render();
+      apply();
       if (isMMListId(settings.listId)) ensureDict();
+      if (isMMWsListId(settings.listId) && wsState !== 'ready' && !wsConnectPromise) wsStart(true);
     });
 
     panel.querySelector('.mp-folder').addEventListener('click', chooseFolder);
@@ -1544,12 +2282,54 @@
     }
   }, true);
 
+  window.addEventListener('keydown', (e) => {
+    if (!isMMWsListId(settings.listId)) return;
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
+    if (wsPhase === 'recall' && (e.key === ' ' || e.key === 'Enter')) {
+      e.preventDefault();
+      e.stopPropagation();
+      wsReveal();
+      return;
+    }
+    if (wsPhase !== 'reveal') return;
+    if (e.key >= '1' && e.key <= '4') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === '4') {
+        if (wsWellArmed) {
+          wsDisarmWell();
+          wsSubmit(MM_WS_RATE['4'].value);
+        } else {
+          wsWellArmed = 1;
+          updateStatus('再按一次 4 确认「太简单」');
+          if (wsWellTimer) clearTimeout(wsWellTimer);
+          wsWellTimer = setTimeout(() => {
+            wsWellTimer = 0;
+            wsWellArmed = 0;
+          }, 2000);
+        }
+        return;
+      }
+      wsDisarmWell();
+      wsSubmit(MM_WS_RATE[e.key].value);
+      return;
+    }
+    if (e.key === 'Backspace' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      e.stopPropagation();
+      wsPrev();
+    }
+  }, true);
+
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('设置', openPanel);
     GM_registerMenuCommand('隐藏 / 显示', toggleHidden);
     GM_registerMenuCommand('下一个词', nextWord);
     GM_registerMenuCommand('更新词表（GitHub）', updateRemoteList);
     GM_registerMenuCommand('同步墨墨今日任务', syncMaimemo);
+    GM_registerMenuCommand('连接墨墨网页端', () => wsStart(true));
   }
 
   document.documentElement.appendChild(root);
@@ -1559,5 +2339,6 @@
   place();
   loadFolderOnStart();
   if (mm.token && isMMListId(settings.listId)) ensureDict();
+  if (mm.wsToken && isMMWsListId(settings.listId)) wsStart();
   maybeAutoSync();
 })();
